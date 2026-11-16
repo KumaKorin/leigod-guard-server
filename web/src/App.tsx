@@ -744,6 +744,20 @@ export default function App() {
                 />
                 <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>达到该封顶时间立即切断暂停 (默认 8 小时)</span>
               </div>
+              <div>
+                <label style={{ display: 'block', fontSize: 13, marginBottom: 6, color: 'var(--text-secondary)' }}>
+                  连续检测失败告警阈值 (次)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={config.max_fail_count || 3}
+                  onChange={(e) => setConfig({ ...config, max_fail_count: e.target.value })}
+                  style={{ width: '100%' }}
+                />
+                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>连续失败达 X 次触发 Webhook，防网络抖动误报 (默认 3)</span>
+              </div>
             </div>
           </div>
 

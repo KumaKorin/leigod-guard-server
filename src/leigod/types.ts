@@ -11,6 +11,9 @@ export interface LeigodAccountRow {
   pause_surplus_seconds: number;
   last_checked_at: string;
   last_notified_hour: number;
+  consecutive_fails: number;
+  last_fail_notified: number;
+  token_expired_notified: number;
   error_message: string;
   created_at: string;
   updated_at: string;

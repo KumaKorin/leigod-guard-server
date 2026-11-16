@@ -66,12 +66,27 @@ function initTables(db: any) {
     );
   `);
 
+  // 迁移新增字段（差分与告警去重，若已存在自动忽略）
+  const columnsToAdd = [
+    'ALTER TABLE accounts ADD COLUMN consecutive_fails INTEGER DEFAULT 0',
+    'ALTER TABLE accounts ADD COLUMN last_fail_notified INTEGER DEFAULT 0',
+    'ALTER TABLE accounts ADD COLUMN token_expired_notified INTEGER DEFAULT 0',
+  ];
+  for (const sql of columnsToAdd) {
+    try {
+      db.exec(sql);
+    } catch {
+      // 忽略已存在列错误
+    }
+  }
+
   // 写入默认设置（若不存在）
   const defaultSettings: Record<string, string> = {
     active_interval_minutes: '10',  // 加速中轮询间隔（分钟）
     idle_interval_minutes: '30',    // 未加速/已暂停轮询间隔（分钟）
     ladder_start_hours: '2',        // 阶梯预警起始小时（从第2小时开始提醒）
     force_pause_hours: '8',         // 强制暂停阈值（默认8小时）
+    max_fail_count: '3',            // 连续检测失败阈值（次，达到后触发 Webhook）
     external_url: '',               // 服务对外访问根地址 (如 http://192.168.1.1:9178)
     webhook_url: '',
     webhook_secret: '',

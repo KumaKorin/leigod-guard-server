@@ -80,6 +80,7 @@ export async function runInspectionCycle() {
 
   const forcePauseHours = parseFloat(getSetting('force_pause_hours', '8'));
   const ladderStartHours = parseInt(getSetting('ladder_start_hours', '2'), 10);
+  const maxFailCount = parseInt(getSetting('max_fail_count', '3'), 10);
 
   for (const acc of accounts) {
     let token = acc.account_token;
@@ -172,12 +173,28 @@ export async function runInspectionCycle() {
         }
       }
 
-      // 更新账号实时状态到数据库
+      // 检查之前是否有过告警，若有则推送恢复通知
+      if (acc.last_fail_notified === 1 || acc.token_expired_notified === 1) {
+        await sendWebhookNotification({
+          event: 'delay_applied',
+          accountId: acc.id,
+          accountLabel: acc.label,
+          title: `✅ 状态恢复正常 - ${acc.label}`,
+          content: `账号【${acc.label}】巡检与登录态已恢复正常！剩余可用时长：${surplusHours} 小时。`,
+          data: { surplusHours },
+        });
+        addAuditLog('recovered', `账号状态恢复正常: ${acc.label}`, acc.id);
+      }
+
+      // 更新账号实时状态到数据库（重置连续失败计数器与告警标记）
       db.prepare(`
         UPDATE accounts SET
           status = ?,
           recover_time = ?,
           pause_surplus_seconds = ?,
+          consecutive_fails = 0,
+          last_fail_notified = 0,
+          token_expired_notified = 0,
           last_checked_at = ?,
           error_message = '',
           updated_at = ?
@@ -192,18 +209,58 @@ export async function runInspectionCycle() {
       );
     } catch (err: any) {
       console.error(`[Scheduler] [${acc.label}] 巡检异常: ${err.message}`);
-      db.prepare(`
-        UPDATE accounts SET status = 'error', error_message = ?, updated_at = ? WHERE id = ?
-      `).run(err.message, new Date().toISOString(), acc.id);
 
+      // 1. Token 失效去重差分告警 (只告警一次，不重复轰炸)
       if (err.isTokenExpired) {
+        if (acc.token_expired_notified !== 1) {
+          await sendWebhookNotification({
+            event: 'token_expired',
+            accountId: acc.id,
+            accountLabel: acc.label,
+            title: `⚠️ Token 失效提醒 - ${acc.label}`,
+            content: `账号【${acc.label}】的雷神登录 Token 已失效，请在 Control Panel 重新换取或填入新 Token！`,
+          });
+          db.prepare(`UPDATE accounts SET token_expired_notified = 1 WHERE id = ?`).run(acc.id);
+          addAuditLog('token_expired', `Token 失效已推 Webhook: ${acc.label}`, acc.id);
+        } else {
+          console.log(`[Scheduler] [${acc.label}] Token 仍失效，已去重跳过重复推送`);
+        }
+      }
+
+      // 2. 连续失败检测与去重差分告警
+      const currentFails = (acc.consecutive_fails || 0) + 1;
+      let shouldNotifyFail = false;
+
+      if (currentFails >= maxFailCount && acc.last_fail_notified !== 1) {
+        shouldNotifyFail = true;
+      }
+
+      db.prepare(`
+        UPDATE accounts SET
+          status = 'error',
+          consecutive_fails = ?,
+          last_fail_notified = CASE WHEN ? = 1 THEN 1 ELSE last_fail_notified END,
+          error_message = ?,
+          updated_at = ?
+        WHERE id = ?
+      `).run(
+        currentFails,
+        shouldNotifyFail ? 1 : 0,
+        err.message,
+        new Date().toISOString(),
+        acc.id
+      );
+
+      if (shouldNotifyFail) {
         await sendWebhookNotification({
           event: 'token_expired',
           accountId: acc.id,
           accountLabel: acc.label,
-          title: `⚠️ Token 失效提醒 - ${acc.label}`,
-          content: `账号【${acc.label}】的雷神登录 Token 已失效，请打开 Control Panel 重新换取或填入新 Token！`,
+          title: `🚨 连续 ${currentFails} 次巡检失败 - ${acc.label}`,
+          content: `账号【${acc.label}】已连续 ${currentFails} 次请求异常（达到告警阈值 ${maxFailCount} 次）！\n最新错误原因：${err.message}\n请检查网络连接或接口状态。`,
+          data: { currentFails, maxFailCount, error: err.message },
         });
+        addAuditLog('consecutive_fails', `连续 ${currentFails} 次失败触发告警: ${acc.label}`, acc.id);
       }
     }
   }
