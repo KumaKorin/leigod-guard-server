@@ -108,7 +108,16 @@ export async function sendWebhookNotification(opts: SendWebhookOptions): Promise
     return { success: false, message: '未配置 Webhook URL' };
   }
 
-  // 2. 准备全部模板变量
+  // 2. 准备全部模板变量（自动兼容分钟与小时双向推算）
+  const rawElapsedMins =
+    opts.data?.elapsedMinutes !== undefined
+      ? opts.data.elapsedMinutes
+      : Math.round((opts.data?.elapsedHours || 0) * 60);
+  const rawElapsedHours =
+    opts.data?.elapsedHours !== undefined
+      ? opts.data.elapsedHours
+      : parseFloat((rawElapsedMins / 60).toFixed(1));
+
   const templateVars: Record<string, any> = {
     event: opts.event,
     title: opts.title,
@@ -119,8 +128,9 @@ export async function sendWebhookNotification(opts: SendWebhookOptions): Promise
     actionToken: actionToken,
     accountId: opts.accountId,
     accountLabel: opts.accountLabel,
-    elapsedHours: opts.data?.elapsedHours || 0,
-    surplusHours: opts.data?.surplusHours || 0,
+    elapsedMinutes: rawElapsedMins,
+    elapsedHours: rawElapsedHours,
+    surplusHours: opts.data?.surplusHours || '0.0',
     timestamp: Date.now(),
     isoTime: new Date().toISOString(),
     ...(opts.data || {}),

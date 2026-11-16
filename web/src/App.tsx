@@ -25,6 +25,67 @@ import {
   Send,
 } from 'lucide-react';
 
+function formatLocalNextTime(isoStr?: string, ms?: number) {
+  if (!isoStr && !ms) return '计算中...';
+  try {
+    const d = ms ? new Date(ms) : new Date(isoStr!);
+    if (isNaN(d.getTime())) return '计算中...';
+    // 强制使用本地浏览器时区 24 小时制 HH:mm:ss
+    const timeStr = d.toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+    const diffMins = Math.max(0, Math.round((d.getTime() - Date.now()) / 60000));
+    return `${timeStr} (约 ${diffMins} 分钟后)`;
+  } catch (e) {
+    return '计算中...';
+  }
+}
+
+function formatLocalTime(isoStr?: string) {
+  if (!isoStr) return '-';
+  try {
+    const d = new Date(isoStr);
+    if (isNaN(d.getTime())) return '-';
+    return d.toLocaleString([], {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+  } catch (e) {
+    return isoStr;
+  }
+}
+
+function formatLogEvent(event?: string) {
+  const ev = event || '';
+  const map: Record<string, { label: string; badge: string }> = {
+    token_refreshed: { label: 'Token 刷新', badge: 'badge-success' },
+    token_auto_refreshed: { label: '自动续期重登', badge: 'badge-success' },
+    token_expired: { label: 'Token 失效', badge: 'badge-error' },
+    token_expire_warn: { label: '到期预警', badge: 'badge-warning' },
+    manual_pause: { label: '手动暂停', badge: 'badge-info' },
+    manual_recover: { label: '手动恢复', badge: 'badge-success' },
+    force_pause: { label: '超时强切', badge: 'badge-error' },
+    ladder_warning: { label: '阶梯预警', badge: 'badge-warning' },
+    action_token_used: { label: '快捷控制执行', badge: 'badge-info' },
+    account_created: { label: '添加账号', badge: 'badge-info' },
+    account_updated: { label: '更新账号', badge: 'badge-info' },
+    account_deleted: { label: '删除账号', badge: 'badge-error' },
+    delay_set: { label: '设置延时', badge: 'badge-warning' },
+    delay_cleared: { label: '清除延时', badge: 'badge-info' },
+    consecutive_fails: { label: '请求异常', badge: 'badge-error' },
+    recovered: { label: '状态恢复', badge: 'badge-success' },
+  };
+  return map[ev] || { label: ev || '操作记录', badge: 'badge-info' };
+}
+
 export default function App() {
   const [initChecked, setInitChecked] = useState(false);
   const [isInitialized, setIsInitialized] = useState(true);
@@ -266,7 +327,7 @@ export default function App() {
   async function handleRefreshToken(id: number, label: string) {
     try {
       const res = await request(`/api/accounts/${id}/refresh-token`, { method: 'POST' });
-      alert(`账号【${label}】Token 刷新成功！有效期至: ${res.tokenExpiry || '7 天后'}`);
+      alert(`账号【${label}】Token 刷新成功！\n有效期至: ${res.tokenExpiry || '7 天后'}\n剩余可用时长: ${res.surplusHours || '0'} 小时`);
       fetchDashboardData();
     } catch (err: any) {
       alert(`刷新 Token 失败: ${err.message}`);
@@ -865,7 +926,7 @@ export default function App() {
               )}
             </div>
             <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
-              下次轮询: {loopState?.nextRunAt ? new Date(loopState.nextRunAt).toLocaleTimeString() : '计算中...'}
+              下次轮询: {formatLocalNextTime(loopState?.nextRunAt, loopState?.nextRunAtMs)}
             </div>
           </div>
         </div>
@@ -1477,22 +1538,27 @@ export default function App() {
                     </td>
                   </tr>
                 ) : (
-                  logs.map((log) => (
-                    <tr key={log.id} style={{ borderBottom: '1px solid var(--border)' }}>
-                      <td style={{ padding: '10px 8px', whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
-                        {new Date(log.created_at).toLocaleString()}
-                      </td>
-                      <td style={{ padding: '10px 8px', whiteSpace: 'nowrap' }}>
-                        <span className="badge badge-info" style={{ padding: '2px 8px', fontSize: 11 }}>
-                          {log.action}
-                        </span>
-                      </td>
-                      <td style={{ padding: '10px 8px', whiteSpace: 'nowrap', color: 'var(--text-primary)' }}>
-                        {log.account_id ? `ID #${log.account_id}` : '-'}
-                      </td>
-                      <td style={{ padding: '10px 8px', color: 'var(--text-secondary)' }}>{log.detail}</td>
-                    </tr>
-                  ))
+                  logs.map((log) => {
+                    const ev = formatLogEvent(log.action || log.event);
+                    return (
+                      <tr key={log.id} style={{ borderBottom: '1px solid var(--border)' }}>
+                        <td style={{ padding: '10px 8px', whiteSpace: 'nowrap', color: 'var(--text-secondary)' }}>
+                          {formatLocalTime(log.created_at || log.createdAt)}
+                        </td>
+                        <td style={{ padding: '10px 8px', whiteSpace: 'nowrap' }}>
+                          <span className={`badge ${ev.badge}`} style={{ padding: '2px 8px', fontSize: 11 }}>
+                            {ev.label}
+                          </span>
+                        </td>
+                        <td style={{ padding: '10px 8px', whiteSpace: 'nowrap', color: 'var(--text-primary)' }}>
+                          {log.account_id || log.accountId ? `ID #${log.account_id || log.accountId}` : '-'}
+                        </td>
+                        <td style={{ padding: '10px 8px', color: 'var(--text-secondary)' }}>
+                          {log.detail || log.message || '-'}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>

@@ -169,9 +169,10 @@ export async function registerRoutes(fastify: FastifyInstance) {
       event: 'test',
       accountId: 1,
       accountLabel: '测试账号',
-      title: '🔔 雷神守护 Webhook 测试推送',
+      title: '雷神守护 Webhook 测试推送',
       content: '这是一条来自雷神守护控制面板的测试消息。如果你看到了本条消息，说明 Webhook 配置与 Body 模板工作完全正常！',
       data: {
+        elapsedMinutes: 150,
         elapsedHours: 2.5,
         surplusHours: 9044.7,
       },
@@ -223,6 +224,22 @@ export async function registerRoutes(fastify: FastifyInstance) {
       const existing = db.prepare('SELECT * FROM accounts WHERE id = ?').get(id) as LeigodAccountRow;
       if (!existing) return reply.status(404).send({ error: '账号不存在' });
 
+      let surplusSeconds = existing.pause_surplus_seconds || 0;
+      let status = existing.status || 'paused';
+      let recoverTime = existing.recover_time || '';
+      const effectiveToken = token || existing.account_token;
+
+      if (effectiveToken && surplusSeconds === 0) {
+        try {
+          const timeLog = await fetchTimeLog(effectiveToken);
+          surplusSeconds = timeLog.pauseSurplusSeconds;
+          status = timeLog.isAccelerating ? 'accelerating' : 'paused';
+          recoverTime = timeLog.recoverTime || '';
+        } catch (e) {
+          // ignore
+        }
+      }
+
       db.prepare(`
         UPDATE accounts SET
           label = ?,
@@ -230,6 +247,9 @@ export async function registerRoutes(fastify: FastifyInstance) {
           password_encrypted = CASE WHEN ? != '' THEN ? ELSE password_encrypted END,
           account_token = CASE WHEN ? != '' THEN ? ELSE account_token END,
           mode = ?,
+          status = CASE WHEN ? != 0 THEN ? ELSE status END,
+          recover_time = CASE WHEN ? != '' THEN ? ELSE recover_time END,
+          pause_surplus_seconds = CASE WHEN ? != 0 THEN ? ELSE pause_surplus_seconds END,
           updated_at = ?
         WHERE id = ?
       `).run(
@@ -238,6 +258,9 @@ export async function registerRoutes(fastify: FastifyInstance) {
         passEnc, passEnc,
         token || '', token || '',
         accMode,
+        surplusSeconds, status,
+        recoverTime, recoverTime,
+        surplusSeconds, surplusSeconds,
         new Date().toISOString(),
         id
       );
@@ -245,15 +268,33 @@ export async function registerRoutes(fastify: FastifyInstance) {
       addAuditLog('account_updated', `更新账号: ${label}`, id);
     } else {
       // 新增
+      let surplusSeconds = 0;
+      let status = 'paused';
+      let recoverTime = '';
+
+      if (token) {
+        try {
+          const timeLog = await fetchTimeLog(token);
+          surplusSeconds = timeLog.pauseSurplusSeconds;
+          status = timeLog.isAccelerating ? 'accelerating' : 'paused';
+          recoverTime = timeLog.recoverTime || '';
+        } catch (e) {
+          // ignore
+        }
+      }
+
       db.prepare(`
-        INSERT INTO accounts (label, phone_encrypted, password_encrypted, account_token, mode, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO accounts (label, phone_encrypted, password_encrypted, account_token, mode, status, recover_time, pause_surplus_seconds, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         label,
         phoneEnc,
         passEnc,
         token || '',
         accMode,
+        status,
+        recoverTime,
+        surplusSeconds,
         new Date().toISOString(),
         new Date().toISOString()
       );
@@ -287,18 +328,50 @@ export async function registerRoutes(fastify: FastifyInstance) {
 
     try {
       const loginRes = await loginWithPassword(phone, password);
+      let surplusSeconds = 0;
+      let status = 'paused';
+      let recoverTime = '';
+
+      try {
+        const timeLog = await fetchTimeLog(loginRes.token);
+        surplusSeconds = timeLog.pauseSurplusSeconds;
+        status = timeLog.isAccelerating ? 'accelerating' : 'paused';
+        recoverTime = timeLog.recoverTime || '';
+      } catch (timeErr: any) {
+        console.warn(`[RefreshToken] 刷新后立即获取时长日志提示: ${timeErr.message}`);
+      }
+
       db.prepare(`
         UPDATE accounts SET
           account_token = ?,
           token_expiry = ?,
-          status = 'paused',
+          status = ?,
+          recover_time = ?,
+          pause_surplus_seconds = ?,
+          last_checked_at = ?,
           error_message = '',
           updated_at = ?
         WHERE id = ?
-      `).run(loginRes.token, loginRes.expiryTime, new Date().toISOString(), acc.id);
+      `).run(
+        loginRes.token,
+        loginRes.expiryTime,
+        status,
+        recoverTime,
+        surplusSeconds,
+        new Date().toISOString(),
+        new Date().toISOString(),
+        acc.id
+      );
 
-      addAuditLog('token_refreshed', `账号 ${acc.label} 密码自动登录刷新 Token 成功`, acc.id);
-      return { success: true, tokenExpiry: loginRes.expiryTime };
+      const surplusHours = (surplusSeconds / 3600).toFixed(1);
+      addAuditLog('token_refreshed', `账号 ${acc.label} 密码自动登录刷新 Token 成功 (剩余 ${surplusHours} 小时)`, acc.id);
+      return {
+        success: true,
+        tokenExpiry: loginRes.expiryTime,
+        surplusHours,
+        status,
+        recoverTime,
+      };
     } catch (err: any) {
       return reply.status(500).send({ error: err.message });
     }
@@ -427,8 +500,18 @@ export async function registerRoutes(fastify: FastifyInstance) {
   // 13. 日志列表查询 (需要登录)
   fastify.get('/api/logs', { preHandler: requireAuth }, async () => {
     const db = getDb();
-    const logs = db.prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 50').all();
-    return logs;
+    const logs = db.prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 50').all() as any[];
+    return logs.map((l) => ({
+      id: l.id,
+      account_id: l.account_id,
+      accountId: l.account_id,
+      event: l.event,
+      action: l.event,
+      message: l.message,
+      detail: l.message,
+      created_at: l.created_at,
+      createdAt: l.created_at,
+    }));
   });
 
   // 14. 核心：本地电脑调用 API (HMAC 签名鉴权)

@@ -8,6 +8,7 @@ let schedulerRunning = true;
 let currentLoopState = {
   lastRunAt: '',
   nextRunAt: '',
+  nextRunAtMs: 0,
   currentIntervalSeconds: 600,
   isDelaying: false,
 };
@@ -315,6 +316,7 @@ export async function startSchedulerLoop() {
     const timeoutMs = getTimeout();
     const nextTime = new Date(Date.now() + timeoutMs);
     currentLoopState.nextRunAt = nextTime.toISOString();
+    currentLoopState.nextRunAtMs = nextTime.getTime();
     console.log(`[Scheduler] 下次巡检时间: ${nextTime.toLocaleTimeString()} (${Math.round(timeoutMs / 60000)} 分钟后)`);
 
     await sleep(timeoutMs);
