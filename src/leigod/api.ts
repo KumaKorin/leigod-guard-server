@@ -120,6 +120,18 @@ export async function fetchTimeLog(token: string): Promise<TimeLogResult> {
     }
   }
 
+  // 核心修复：当正在加速或最新日志中 pause_surplus_time 为 0 时，通过 /api/user/info 获取权威的实时剩余秒数 expiry_time_samp
+  if (pauseSurplusSeconds <= 0) {
+    try {
+      const uData = await requestApi('/api/user/info', {}, token);
+      if (uData.code === 0 && uData.data?.expiry_time_samp) {
+        pauseSurplusSeconds = uData.data.expiry_time_samp;
+      }
+    } catch {
+      // 忽略辅助查询异常
+    }
+  }
+
   return {
     isAccelerating,
     recoverTime,

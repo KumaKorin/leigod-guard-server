@@ -226,19 +226,45 @@ export async function runInspectionCycle() {
           try {
             console.log(`[Scheduler] [${acc.label}] 检测到 Token 失效，尝试用账号密码自动无感刷新...`);
             const loginRes = await loginWithPassword(phone, password);
+
+            let newSurplus = acc.pause_surplus_seconds || 0;
+            let newStatus = acc.status;
+            let newRecoverTime = acc.recover_time || '';
+            try {
+              const freshTimeLog = await fetchTimeLog(loginRes.token);
+              newSurplus = freshTimeLog.pauseSurplusSeconds;
+              newStatus = freshTimeLog.isAccelerating ? 'accelerating' : 'paused';
+              newRecoverTime = freshTimeLog.recoverTime || '';
+            } catch (timeErr: any) {
+              console.warn(`[Scheduler] [${acc.label}] 刷新后获取实时状态提示: ${timeErr.message}`);
+            }
+
             db.prepare(`
               UPDATE accounts SET
                 account_token = ?,
                 token_expiry = ?,
+                status = ?,
+                recover_time = ?,
+                pause_surplus_seconds = ?,
                 token_expired_notified = 0,
                 consecutive_fails = 0,
                 last_fail_notified = 0,
+                last_checked_at = ?,
                 error_message = '',
                 updated_at = ?
               WHERE id = ?
-            `).run(loginRes.token, loginRes.expiryTime, new Date().toISOString(), acc.id);
-            addAuditLog('token_auto_refreshed', `Token 已自动通过密码无感刷新成功: ${acc.label}`, acc.id);
-            console.log(`[Scheduler] [${acc.label}] Token 自动刷新成功，有效期至: ${loginRes.expiryTime}`);
+            `).run(
+              loginRes.token,
+              loginRes.expiryTime,
+              newStatus,
+              newRecoverTime,
+              newSurplus,
+              new Date().toISOString(),
+              new Date().toISOString(),
+              acc.id
+            );
+            addAuditLog('token_auto_refreshed', `Token 已自动通过密码无感刷新成功 (剩余 ${(newSurplus / 3600).toFixed(1)} 小时): ${acc.label}`, acc.id);
+            console.log(`[Scheduler] [${acc.label}] Token 自动刷新成功，有效期至: ${loginRes.expiryTime}，剩余时长: ${(newSurplus / 3600).toFixed(1)} 小时`);
             continue;
           } catch (loginErr: any) {
             console.error(`[Scheduler] [${acc.label}] 自动无感重登失败: ${loginErr.message}`);
