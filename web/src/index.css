@@ -37,6 +37,7 @@ button {
   border-radius: 8px;
   font-size: 13px;
   font-weight: 500;
+  color: var(--text-primary);
   transition: all 0.15s ease;
   display: inline-flex;
   align-items: center;
@@ -142,6 +143,23 @@ input:focus, select:focus, textarea:focus {
 }
 .badge-muted .badge-dot {
   background: #71717a;
+}
+
+.preset-pill {
+  padding: 4px 10px;
+  font-size: 11px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  border-radius: 6px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.preset-pill:hover {
+  background: var(--bg-card-hover);
+  border-color: var(--border-focus);
+  color: #fff;
 }
 
 .modal-overlay {

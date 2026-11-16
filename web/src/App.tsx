@@ -1311,33 +1311,33 @@ export default function App() {
               <div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
                   <label style={{ fontSize: 13 }}>自定义 Webhook Body 模板 (JSON)</label>
-                  <div style={{ display: 'flex', gap: 6 }}>
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                     <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>一键载入预设:</span>
                     <button
                       type="button"
+                      className="preset-pill"
                       onClick={() => applyTemplatePreset('telegram_md_table')}
-                      style={{ padding: '2px 8px', fontSize: 11, background: 'var(--bg-secondary)' }}
                     >
                       Telegram (带表格)
                     </button>
                     <button
                       type="button"
+                      className="preset-pill"
                       onClick={() => applyTemplatePreset('feishu_card')}
-                      style={{ padding: '2px 8px', fontSize: 11, background: 'var(--bg-secondary)' }}
                     >
                       飞书卡片
                     </button>
                     <button
                       type="button"
+                      className="preset-pill"
                       onClick={() => applyTemplatePreset('wecom_md')}
-                      style={{ padding: '2px 8px', fontSize: 11, background: 'var(--bg-secondary)' }}
                     >
                       企业微信
                     </button>
                     <button
                       type="button"
+                      className="preset-pill"
                       onClick={() => applyTemplatePreset('dingtalk_md')}
-                      style={{ padding: '2px 8px', fontSize: 11, background: 'var(--bg-secondary)' }}
                     >
                       钉钉
                     </button>
