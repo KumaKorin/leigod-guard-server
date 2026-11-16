@@ -630,11 +630,11 @@ export default function App() {
                   <span style={{ fontWeight: 500 }}>{actionInfo.accountLabel}</span>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                     {actionInfo.status === 'accelerating' ? (
-                      <span className="badge badge-success">
+                      <span className="badge badge-warning">
                         <span className="badge-dot" /> 加速中
                       </span>
                     ) : (
-                      <span className="badge badge-warning">
+                      <span className="badge badge-success">
                         <span className="badge-dot" /> 已暂停
                       </span>
                     )}
@@ -1106,13 +1106,13 @@ export default function App() {
                         </div>
                       </div>
 
-                      {/* 状态徽标 (纯扁平无 Emoji) */}
+                      {/* 状态徽标 (纯扁平无 Emoji：暂停中绿色，加速中黄色) */}
                       {acc.status === 'accelerating' ? (
-                        <span className="badge badge-success">
+                        <span className="badge badge-warning">
                           <span className="badge-dot" /> 加速中
                         </span>
                       ) : acc.status === 'paused' ? (
-                        <span className="badge badge-warning">
+                        <span className="badge badge-success">
                           <span className="badge-dot" /> 已暂停
                         </span>
                       ) : (
@@ -1132,9 +1132,11 @@ export default function App() {
                         marginBottom: 16,
                       }}
                     >
-                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                        <span style={{ color: 'var(--text-secondary)' }}>剩余可用时长:</span>
-                        <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span style={{ color: acc.status === 'accelerating' ? '#f59e0b' : 'var(--text-secondary)' }}>
+                          {acc.status === 'accelerating' ? '加速中:' : '剩余可用时长:'}
+                        </span>
+                        <span style={{ fontWeight: 600, color: acc.status === 'accelerating' ? '#f59e0b' : '#10b981' }}>
                           {acc.surplusHours} 小时
                         </span>
                       </div>

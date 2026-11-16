@@ -7,7 +7,7 @@ import {
   encryptText,
   decryptText,
 } from '../crypto.js';
-import { getSchedulerState, runInspectionCycle } from '../scheduler.js';
+import { getSchedulerState, runInspectionCycle, wakeScheduler } from '../scheduler.js';
 import { executePause, executeRecover, fetchTimeLog, loginWithPassword, sendSmsCode, loginWithSms } from '../leigod/api.js';
 import type { LeigodAccountRow } from '../leigod/types.js';
 
@@ -478,6 +478,7 @@ export async function registerRoutes(fastify: FastifyInstance) {
   // 11. 立即触发一轮全局状态刷新 (需要登录，支持 GET 与 POST)
   fastify.all('/api/inspection/trigger', { preHandler: requireAuth }, async () => {
     await runInspectionCycle();
+    wakeScheduler();
     return { success: true };
   });
 
@@ -494,6 +495,7 @@ export async function registerRoutes(fastify: FastifyInstance) {
       setSetting('delay_reason', `用户手动延时 ${hours} 小时`);
       addAuditLog('delay_set', `用户设置了 ${hours} 小时延时`);
     }
+    wakeScheduler();
     return { success: true };
   });
 

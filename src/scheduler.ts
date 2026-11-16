@@ -13,7 +13,36 @@ let currentLoopState = {
   isDelaying: false,
 };
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+let sleepResolve: (() => void) | null = null;
+
+export function interruptibleSleep(ms: number) {
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      sleepResolve = null;
+      resolve();
+    }, ms);
+
+    sleepResolve = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+  });
+}
+
+export function wakeScheduler() {
+  const timeoutMs = getTimeout();
+  const nextTime = new Date(Date.now() + timeoutMs);
+  currentLoopState.nextRunAt = nextTime.toISOString();
+  currentLoopState.nextRunAtMs = nextTime.getTime();
+
+  if (sleepResolve) {
+    const r = sleepResolve;
+    sleepResolve = null;
+    r();
+  }
+}
+
+const sleep = interruptibleSleep;
 
 /**
  * 动态计算下一次休眠时长 getTimeout()
@@ -54,6 +83,9 @@ export function getTimeout(): number {
 }
 
 export function getSchedulerState() {
+  const now = Date.now();
+  const delayedUntil = parseInt(getSetting('delayed_until', '0'), 10);
+  currentLoopState.isDelaying = delayedUntil > now;
   return currentLoopState;
 }
 
