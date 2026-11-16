@@ -260,6 +260,38 @@ export async function registerRoutes(fastify: FastifyInstance) {
     return { success: true };
   });
 
+  // 8.1 刷新 Token（使用已保存的账号密码重新自动登录）
+  fastify.post('/api/accounts/:id/refresh-token', { preHandler: requireAuth }, async (request: FastifyRequest<{ Params: { id: string } }>, reply) => {
+    const db = getDb();
+    const acc = db.prepare('SELECT * FROM accounts WHERE id = ?').get(request.params.id) as LeigodAccountRow;
+    if (!acc) return reply.status(404).send({ error: '账号不存在' });
+
+    const phone = decryptText(acc.phone_encrypted);
+    const password = decryptText(acc.password_encrypted);
+
+    if (!phone || !password) {
+      return reply.status(400).send({ error: '该账号未配置手机号或密码，无法自动重新登录' });
+    }
+
+    try {
+      const loginRes = await loginWithPassword(phone, password);
+      db.prepare(`
+        UPDATE accounts SET
+          account_token = ?,
+          token_expiry = ?,
+          status = 'paused',
+          error_message = '',
+          updated_at = ?
+        WHERE id = ?
+      `).run(loginRes.token, loginRes.expiryTime, new Date().toISOString(), acc.id);
+
+      addAuditLog('token_refreshed', `账号 ${acc.label} 密码自动登录刷新 Token 成功`, acc.id);
+      return { success: true, tokenExpiry: loginRes.expiryTime };
+    } catch (err: any) {
+      return reply.status(500).send({ error: err.message });
+    }
+  });
+
   // 9. 单独控制：手动暂停 (需要登录)
   fastify.post('/api/accounts/:id/pause', { preHandler: requireAuth }, async (request: FastifyRequest<{ Params: { id: string } }>, reply) => {
     const db = getDb();

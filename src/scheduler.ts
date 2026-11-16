@@ -210,8 +210,35 @@ export async function runInspectionCycle() {
     } catch (err: any) {
       console.error(`[Scheduler] [${acc.label}] 巡检异常: ${err.message}`);
 
-      // 1. Token 失效去重差分告警 (只告警一次，不重复轰炸)
+      // 1. Token 失效处理：优先尝试利用保存的账号密码自动无感重登
       if (err.isTokenExpired) {
+        const phone = decryptText(acc.phone_encrypted);
+        const password = decryptText(acc.password_encrypted);
+
+        if (phone && password) {
+          try {
+            console.log(`[Scheduler] [${acc.label}] 检测到 Token 失效，尝试用账号密码自动无感刷新...`);
+            const loginRes = await loginWithPassword(phone, password);
+            db.prepare(`
+              UPDATE accounts SET
+                account_token = ?,
+                token_expiry = ?,
+                token_expired_notified = 0,
+                consecutive_fails = 0,
+                last_fail_notified = 0,
+                error_message = '',
+                updated_at = ?
+              WHERE id = ?
+            `).run(loginRes.token, loginRes.expiryTime, new Date().toISOString(), acc.id);
+            addAuditLog('token_auto_refreshed', `Token 已自动通过密码无感刷新成功: ${acc.label}`, acc.id);
+            console.log(`[Scheduler] [${acc.label}] Token 自动刷新成功，有效期至: ${loginRes.expiryTime}`);
+            continue;
+          } catch (loginErr: any) {
+            console.error(`[Scheduler] [${acc.label}] 自动无感重登失败: ${loginErr.message}`);
+          }
+        }
+
+        // 若未保存密码或自动重登失败，则触发去重差分告警 (只告警一次，不重复轰炸)
         if (acc.token_expired_notified !== 1) {
           await sendWebhookNotification({
             event: 'token_expired',

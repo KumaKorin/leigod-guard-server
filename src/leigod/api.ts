@@ -210,41 +210,149 @@ export async function executeRecover(token: string): Promise<{ success: boolean;
 }
 
 /**
+ * 带有 Cookie 记忆机制的 CookieJar
+ * 用于在 CloudWAF 拦截和握手期间记录 Set-Cookie 并携带重试
+ */
+export class CookieJar {
+  private cookies = new Map<string, string>();
+
+  recordCookies(response: Response) {
+    let setCookies: string[] = [];
+    if (typeof (response.headers as any).getSetCookie === 'function') {
+      setCookies = (response.headers as any).getSetCookie();
+    } else {
+      const single = response.headers.get('set-cookie');
+      if (single) setCookies = [single];
+    }
+    for (const raw of setCookies) {
+      const parts = raw.split(';')[0];
+      const eqIdx = parts.indexOf('=');
+      if (eqIdx !== -1) {
+        const name = parts.substring(0, eqIdx).trim();
+        const value = parts.substring(eqIdx + 1).trim();
+        this.cookies.set(name, value);
+      }
+    }
+  }
+
+  getCookieHeader(): string {
+    return Array.from(this.cookies.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+  }
+}
+
+/**
  * 尝试通过账号密码自动换取 Token
+ * 支持 CookieJar 记忆 + 随机 Jitter 自动穿透 CloudWAF (HTTP 418)
  */
 export async function loginWithPassword(
   phone: string,
   rawPasswordOrMd5: string
 ): Promise<{ token: string; expiryTime: string }> {
   const passwordMd5 = rawPasswordOrMd5.length === 32 ? rawPasswordOrMd5 : md5(rawPasswordOrMd5);
+  const jar = new CookieJar();
 
-  const payload = signParams({
-    username: phone,
-    password: passwordMd5,
-    user_type: '0',
-    src_channel: 'guanwang',
-    code: '',
-    country_code: '86',
-    lang: 'zh_CN',
-    os_type: 4,
-  });
-
-  const data = await requestApi('/api/auth/login/v1', payload);
-
-  if (data.code !== 0) {
-    throw new Error(`密码登录失败 (${data.code}): ${data.msg}`);
+  // 1. 预热抓取官网首页 WAF 基础会话 Cookie
+  try {
+    const homeRes = await fetch('https://www.leigod.com/', {
+      headers: {
+        'User-Agent': EDGE_HEADERS['User-Agent'],
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': EDGE_HEADERS['Accept-Language'],
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+    jar.recordCookies(homeRes);
+  } catch {
+    // 忽略预热错误
   }
 
-  const loginInfo = data.data?.login_info || {};
-  const accountToken = loginInfo.account_token;
-  if (!accountToken) {
-    throw new Error('登录响应缺少 account_token');
+  const url = `${PRIMARY_HOST}/api/auth/login/v1${COMMON_QUERY}`;
+  const maxAttempts = 8;
+  let lastErrorMsg = '';
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    // 必须包含 region_code 与 query 参数一同参与签名计算
+    const payload = signParams({
+      username: phone,
+      password: passwordMd5,
+      user_type: '0',
+      src_channel: 'guanwang',
+      country_code: 86,
+      region_code: 1,
+      code: '',
+      lang: 'zh_CN',
+      os_type: 4,
+    });
+
+    const cookieHeader = jar.getCookieHeader();
+    const headers: Record<string, string> = {
+      ...EDGE_HEADERS,
+      'Content-Type': 'application/json',
+    };
+    if (cookieHeader) {
+      headers['Cookie'] = cookieHeader;
+    }
+
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(8000),
+      });
+
+      jar.recordCookies(res);
+
+      if (res.status === 418) {
+        lastErrorMsg = 'CloudWAF 握手中 (418)';
+      } else if (res.ok) {
+        const text = await res.text();
+        let data: any;
+        try {
+          data = JSON.parse(text);
+        } catch {
+          lastErrorMsg = `非 JSON 响应: ${text.slice(0, 50)}`;
+          continue;
+        }
+
+        if (data.code === 0) {
+          const loginInfo = data.data?.login_info || {};
+          const accountToken = loginInfo.account_token;
+          if (!accountToken) {
+            throw new Error('登录响应缺少 account_token');
+          }
+          return {
+            token: accountToken,
+            expiryTime: loginInfo.expiry_time || '',
+          };
+        }
+
+        // 确定性业务错误无需继续无谓重试
+        if (data.code === 500001) {
+          throw new Error('用户名和密码不匹配 (500001)');
+        }
+        if (data.code === 400820) {
+          throw new Error('登录过于频繁，请 1 分钟后再试 (400820)');
+        }
+
+        lastErrorMsg = `${data.code} - ${data.msg}`;
+      } else {
+        lastErrorMsg = `HTTP ${res.status}`;
+      }
+    } catch (err: any) {
+      if (err.message.includes('500001') || err.message.includes('400820')) {
+        throw err;
+      }
+      lastErrorMsg = err.message;
+    }
+
+    if (attempt < maxAttempts) {
+      const jitter = Math.floor(1000 + Math.random() * 1500);
+      await new Promise((r) => setTimeout(r, jitter));
+    }
   }
 
-  return {
-    token: accountToken,
-    expiryTime: loginInfo.expiry_time || '',
-  };
+  throw new Error(`密码登录失败（已自动重试 ${maxAttempts} 次）: ${lastErrorMsg}`);
 }
 
 /**

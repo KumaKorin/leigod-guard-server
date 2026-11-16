@@ -15,7 +15,8 @@ import {
   Copy,
   CheckCircle2,
   Hourglass,
-  LogOut
+  LogOut,
+  Key
 } from 'lucide-react';
 
 export default function App() {
@@ -253,6 +254,16 @@ export default function App() {
       fetchDashboardData();
     } catch (err: any) {
       alert(err.message);
+    }
+  }
+
+  async function handleRefreshToken(id: number, label: string) {
+    try {
+      await request(`/api/accounts/${id}/refresh-token`, { method: 'POST' });
+      alert(`账号【${label}】Token 刷新成功！`);
+      fetchDashboardData();
+    } catch (err: any) {
+      alert(`刷新 Token 失败: ${err.message}`);
     }
   }
 
@@ -655,6 +666,15 @@ export default function App() {
                         style={{ flex: 1, padding: '8px', background: '#10b981', color: '#fff' }}
                       >
                         <Play size={14} /> 开启加速
+                      </button>
+                    )}
+                    {acc.hasPassword && (
+                      <button
+                        onClick={() => handleRefreshToken(acc.id, acc.label)}
+                        style={{ padding: '8px 12px', background: 'var(--bg-secondary)', color: 'var(--primary-color)' }}
+                        title="使用账号密码自动重新登录换取新 Token"
+                      >
+                        <Key size={14} />
                       </button>
                     )}
                     <button
