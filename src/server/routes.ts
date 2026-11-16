@@ -95,11 +95,16 @@ export async function registerRoutes(fastify: FastifyInstance) {
   // 4. 获取所有配置项 (需要登录)
   fastify.get('/api/config', { preHandler: requireAuth }, async () => {
     const all = getAllSettings();
+    const ladderStartMin = parseInt(all.ladder_start_minutes || '', 10) || Math.round(parseFloat(all.ladder_start_hours || '2') * 60);
+    const forcePauseMin = parseInt(all.force_pause_minutes || '', 10) || Math.round(parseFloat(all.force_pause_hours || '8') * 60);
+
     return {
       active_interval_minutes: parseInt(all.active_interval_minutes || '10', 10),
       idle_interval_minutes: parseInt(all.idle_interval_minutes || '30', 10),
-      ladder_start_hours: parseInt(all.ladder_start_hours || '2', 10),
-      force_pause_hours: parseFloat(all.force_pause_hours || '8'),
+      ladder_start_minutes: ladderStartMin,
+      force_pause_minutes: forcePauseMin,
+      ladder_start_hours: Math.round(ladderStartMin / 60),
+      force_pause_hours: parseFloat((forcePauseMin / 60).toFixed(1)),
       max_fail_count: parseInt(all.max_fail_count || '3', 10),
       external_url: all.external_url || '',
       webhook_url: all.webhook_url || '',
@@ -118,6 +123,8 @@ export async function registerRoutes(fastify: FastifyInstance) {
     const allowedKeys = [
       'active_interval_minutes',
       'idle_interval_minutes',
+      'ladder_start_minutes',
+      'force_pause_minutes',
       'ladder_start_hours',
       'force_pause_hours',
       'max_fail_count',
@@ -289,6 +296,72 @@ export async function registerRoutes(fastify: FastifyInstance) {
       return { success: true, tokenExpiry: loginRes.expiryTime };
     } catch (err: any) {
       return reply.status(500).send({ error: err.message });
+    }
+  });
+
+  // 8.2 校验单个账号 Token 有效性与当前真实状态
+  fastify.post('/api/accounts/:id/verify', { preHandler: requireAuth }, async (request: FastifyRequest<{ Params: { id: string } }>, reply) => {
+    const db = getDb();
+    const acc = db.prepare('SELECT * FROM accounts WHERE id = ?').get(request.params.id) as LeigodAccountRow;
+    if (!acc || !acc.account_token) return reply.status(404).send({ error: '账号不存在或未填入 Token' });
+
+    try {
+      const timeLog = await fetchTimeLog(acc.account_token);
+      const status = timeLog.isAccelerating ? 'accelerating' : 'paused';
+      db.prepare(`
+        UPDATE accounts SET
+          status = ?,
+          recover_time = ?,
+          pause_surplus_seconds = ?,
+          consecutive_fails = 0,
+          token_expired_notified = 0,
+          last_checked_at = ?,
+          error_message = '',
+          updated_at = ?
+        WHERE id = ?
+      `).run(
+        status,
+        timeLog.recoverTime,
+        timeLog.pauseSurplusSeconds,
+        new Date().toISOString(),
+        new Date().toISOString(),
+        acc.id
+      );
+
+      return {
+        valid: true,
+        status,
+        isAccelerating: timeLog.isAccelerating,
+        surplusHours: (timeLog.pauseSurplusSeconds / 3600).toFixed(1),
+        recoverTime: timeLog.recoverTime,
+      };
+    } catch (err: any) {
+      if (err.isTokenExpired) {
+        db.prepare(`UPDATE accounts SET status = 'error', error_message = ?, updated_at = ? WHERE id = ?`)
+          .run(err.message, new Date().toISOString(), acc.id);
+        return reply.status(400).send({ valid: false, error: 'Token 已失效，请重新登录换取新 Token' });
+      }
+      return reply.status(500).send({ valid: false, error: err.message });
+    }
+  });
+
+  // 8.3 独立测试任意 Token 的有效性
+  fastify.post('/api/token/verify', { preHandler: requireAuth }, async (request: FastifyRequest<{ Body: { token: string } }>, reply) => {
+    const testToken = (request.body as any)?.token;
+    if (!testToken) return reply.status(400).send({ valid: false, error: 'Token 不能为空' });
+
+    try {
+      const timeLog = await fetchTimeLog(testToken);
+      return {
+        valid: true,
+        isAccelerating: timeLog.isAccelerating,
+        surplusHours: (timeLog.pauseSurplusSeconds / 3600).toFixed(1),
+      };
+    } catch (err: any) {
+      return reply.status(400).send({
+        valid: false,
+        error: err.isTokenExpired ? 'Token 已失效' : err.message,
+      });
     }
   });
 

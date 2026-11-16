@@ -71,6 +71,7 @@ function initTables(db: any) {
     'ALTER TABLE accounts ADD COLUMN consecutive_fails INTEGER DEFAULT 0',
     'ALTER TABLE accounts ADD COLUMN last_fail_notified INTEGER DEFAULT 0',
     'ALTER TABLE accounts ADD COLUMN token_expired_notified INTEGER DEFAULT 0',
+    'ALTER TABLE accounts ADD COLUMN last_notified_minute INTEGER DEFAULT 0',
   ];
   for (const sql of columnsToAdd) {
     try {
@@ -84,8 +85,10 @@ function initTables(db: any) {
   const defaultSettings: Record<string, string> = {
     active_interval_minutes: '10',  // 加速中轮询间隔（分钟）
     idle_interval_minutes: '30',    // 未加速/已暂停轮询间隔（分钟）
-    ladder_start_hours: '2',        // 阶梯预警起始小时（从第2小时开始提醒）
-    force_pause_hours: '8',         // 强制暂停阈值（默认8小时）
+    ladder_start_minutes: '120',    // 阶梯预警起始时间（分钟，默认 120 分钟）
+    force_pause_minutes: '480',     // 强制暂停阈值（分钟，默认 480 分钟）
+    ladder_start_hours: '2',        // 兼容旧版配置（小时）
+    force_pause_hours: '8',         // 兼容旧版配置（小时）
     max_fail_count: '3',            // 连续检测失败阈值（次，达到后触发 Webhook）
     external_url: '',               // 服务对外访问根地址 (如 http://192.168.1.1:9178)
     webhook_url: '',

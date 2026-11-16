@@ -78,8 +78,12 @@ export async function runInspectionCycle() {
     return;
   }
 
-  const forcePauseHours = parseFloat(getSetting('force_pause_hours', '8'));
-  const ladderStartHours = parseInt(getSetting('ladder_start_hours', '2'), 10);
+  const forcePauseMinutes =
+    parseInt(getSetting('force_pause_minutes', ''), 10) ||
+    Math.round(parseFloat(getSetting('force_pause_hours', '8')) * 60);
+  const ladderStartMinutes =
+    parseInt(getSetting('ladder_start_minutes', ''), 10) ||
+    Math.round(parseFloat(getSetting('ladder_start_hours', '2')) * 60);
   const maxFailCount = parseInt(getSetting('max_fail_count', '3'), 10);
 
   for (const acc of accounts) {
@@ -116,20 +120,21 @@ export async function runInspectionCycle() {
 
       const status = timeLog.isAccelerating ? 'accelerating' : 'paused';
       const surplusHours = (timeLog.pauseSurplusSeconds / 3600).toFixed(1);
+      const elapsedMinutes = Math.floor(timeLog.elapsedSeconds / 60);
+      const elapsedHours = (timeLog.elapsedSeconds / 3600).toFixed(1);
 
       // 守卫模式逻辑
       if (acc.mode === 'guard') {
         if (timeLog.isAccelerating) {
-          const currentHour = Math.floor(timeLog.elapsedHours);
-
-          // 1) 达到全局硬阈值（默认 8 小时）：强制切断暂停
-          if (timeLog.elapsedHours >= forcePauseHours) {
-            console.log(`[Scheduler] [${acc.label}] 连续加速已达 ${timeLog.elapsedHours} 小时，执行强制暂停！`);
+          // 1) 达到全局硬阈值（分钟）：强制切断暂停
+          if (elapsedMinutes >= forcePauseMinutes) {
+            console.log(`[Scheduler] [${acc.label}] 连续加速已达 ${elapsedMinutes} 分钟，执行强制暂停！`);
             const pauseRes = await executePause(token);
 
             db.prepare(`
               UPDATE accounts SET
                 status = 'paused',
+                last_notified_minute = 0,
                 last_notified_hour = 0,
                 last_checked_at = ?,
                 updated_at = ?
@@ -140,35 +145,36 @@ export async function runInspectionCycle() {
               event: 'force_pause',
               accountId: acc.id,
               accountLabel: acc.label,
-              title: `🛑 雷神加速器自动暂停 - ${acc.label}`,
-              content: `账号【${acc.label}】已连续加速达 ${timeLog.elapsedHours} 小时（超过阈值 ${forcePauseHours}h），已自动执行切断暂停！\n剩余时长：${surplusHours} 小时。`,
-              data: { elapsedHours: timeLog.elapsedHours, surplusHours },
+              title: `[自动切断] 雷神加速器自动暂停 - ${acc.label}`,
+              content: `账号【${acc.label}】已连续加速达 ${elapsedMinutes} 分钟（超过切断阈值 ${forcePauseMinutes} 分钟），系统已自动执行暂停！\n剩余总时长：${surplusHours} 小时。`,
+              data: { elapsedMinutes, elapsedHours: parseFloat(elapsedHours), forcePauseMinutes, surplusHours },
             });
 
-            addAuditLog('force_pause', `连续加速 ${timeLog.elapsedHours}h 触发自动暂停`, acc.id);
+            addAuditLog('force_pause', `连续加速 ${elapsedMinutes}min 触发自动暂停`, acc.id);
             continue;
           }
 
-          // 2) 阶梯式提醒（超过 2 小时、3 小时... 每小时推一次）
-          if (currentHour >= ladderStartHours && currentHour > (acc.last_notified_hour || 0)) {
-            console.log(`[Scheduler] [${acc.label}] 连续加速满 ${currentHour} 小时，推送阶梯提醒`);
+          // 2) 阶梯式提醒（超过起始分钟后，每 60 分钟推一次）
+          const lastNotifiedMin = (acc as any).last_notified_minute || ((acc.last_notified_hour || 0) * 60);
+          if (elapsedMinutes >= ladderStartMinutes && elapsedMinutes >= lastNotifiedMin + 60) {
+            console.log(`[Scheduler] [${acc.label}] 连续加速满 ${elapsedMinutes} 分钟，推送阶梯提醒`);
 
             await sendWebhookNotification({
               event: 'ladder_warning',
               accountId: acc.id,
               accountLabel: acc.label,
-              title: `⏱️ 加速时长阶梯提醒 (${currentHour}h) - ${acc.label}`,
-              content: `账号【${acc.label}】已连续加速 ${currentHour} 小时。\n系统设定的封顶切断阈值为 ${forcePauseHours} 小时。\n剩余总时长：${surplusHours} 小时。\n若你仍在游戏中，可在下方链接选择延时。`,
-              data: { currentHour, forcePauseHours, surplusHours },
+              title: `[阶梯提醒] 加速时长预警 (${elapsedMinutes} 分钟) - ${acc.label}`,
+              content: `账号【${acc.label}】已连续加速 ${elapsedMinutes} 分钟（约 ${elapsedHours} 小时）。\n系统设定的强制切断阈值为 ${forcePauseMinutes} 分钟。\n剩余总时长：${surplusHours} 小时。\n若你仍在游戏中，可在下方链接选择延时。`,
+              data: { elapsedMinutes, elapsedHours: parseFloat(elapsedHours), forcePauseMinutes, surplusHours },
             });
 
-            db.prepare(`UPDATE accounts SET last_notified_hour = ? WHERE id = ?`).run(currentHour, acc.id);
-            addAuditLog('ladder_warning', `连续加速满 ${currentHour}h 推送阶梯预警`, acc.id);
+            db.prepare(`UPDATE accounts SET last_notified_minute = ? WHERE id = ?`).run(elapsedMinutes, acc.id);
+            addAuditLog('ladder_warning', `连续加速满 ${elapsedMinutes}min 推送阶梯预警`, acc.id);
           }
         } else {
-          // 当前未加速，重置通知小时计数
-          if (acc.last_notified_hour > 0) {
-            db.prepare(`UPDATE accounts SET last_notified_hour = 0 WHERE id = ?`).run(acc.id);
+          // 当前未加速，重置通知计数
+          if (((acc as any).last_notified_minute || 0) > 0 || (acc.last_notified_hour || 0) > 0) {
+            db.prepare(`UPDATE accounts SET last_notified_minute = 0, last_notified_hour = 0 WHERE id = ?`).run(acc.id);
           }
         }
       }
@@ -179,7 +185,7 @@ export async function runInspectionCycle() {
           event: 'delay_applied',
           accountId: acc.id,
           accountLabel: acc.label,
-          title: `✅ 状态恢复正常 - ${acc.label}`,
+          title: `[状态恢复] 巡检状态恢复正常 - ${acc.label}`,
           content: `账号【${acc.label}】巡检与登录态已恢复正常！剩余可用时长：${surplusHours} 小时。`,
           data: { surplusHours },
         });
@@ -244,7 +250,7 @@ export async function runInspectionCycle() {
             event: 'token_expired',
             accountId: acc.id,
             accountLabel: acc.label,
-            title: `⚠️ Token 失效提醒 - ${acc.label}`,
+            title: `[Token 失效] 登录令牌已失效 - ${acc.label}`,
             content: `账号【${acc.label}】的雷神登录 Token 已失效，请在 Control Panel 重新换取或填入新 Token！`,
           });
           db.prepare(`UPDATE accounts SET token_expired_notified = 1 WHERE id = ?`).run(acc.id);
@@ -283,7 +289,7 @@ export async function runInspectionCycle() {
           event: 'token_expired',
           accountId: acc.id,
           accountLabel: acc.label,
-          title: `🚨 连续 ${currentFails} 次巡检失败 - ${acc.label}`,
+          title: `[巡检失败] 连续 ${currentFails} 次巡检失败 - ${acc.label}`,
           content: `账号【${acc.label}】已连续 ${currentFails} 次请求异常（达到告警阈值 ${maxFailCount} 次）！\n最新错误原因：${err.message}\n请检查网络连接或接口状态。`,
           data: { currentFails, maxFailCount, error: err.message },
         });
