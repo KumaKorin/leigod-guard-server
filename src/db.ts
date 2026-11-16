@@ -74,6 +74,8 @@ function initTables(db: any) {
     force_pause_hours: '8',         // 强制暂停阈值（默认8小时）
     webhook_url: '',
     webhook_secret: '',
+    webhook_template: '',           // 自定义 Webhook Body 模板 (JSON 格式，支持 {{title}}, {{content}}, {{actionUrl}} 等占位符)
+    webhook_headers: '',            // 自定义 Webhook 请求头 (JSON 格式)
     hmac_secret: generateRandomHex(16), // 自动生成默认的 32 位 Hex 本地鉴权密钥
     delayed_until: '0',             // 延时截止时间戳（毫秒）
     delay_reason: '',

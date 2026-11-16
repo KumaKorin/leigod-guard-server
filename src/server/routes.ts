@@ -102,6 +102,8 @@ export async function registerRoutes(fastify: FastifyInstance) {
       force_pause_hours: parseFloat(all.force_pause_hours || '8'),
       webhook_url: all.webhook_url || '',
       webhook_secret: all.webhook_secret || '',
+      webhook_template: all.webhook_template || '',
+      webhook_headers: all.webhook_headers || '',
       hmac_secret: all.hmac_secret || '',
       delayed_until: parseInt(all.delayed_until || '0', 10),
       delay_reason: all.delay_reason || '',
@@ -118,6 +120,8 @@ export async function registerRoutes(fastify: FastifyInstance) {
       'force_pause_hours',
       'webhook_url',
       'webhook_secret',
+      'webhook_template',
+      'webhook_headers',
       'hmac_secret',
     ];
 
@@ -137,6 +141,27 @@ export async function registerRoutes(fastify: FastifyInstance) {
       setSetting('master_token', newToken);
       return { success: true, newToken };
     }
+
+    addAuditLog('config_updated', '用户更新了系统配置');
+    return { success: true };
+  });
+
+  // 5.1 测试发送 Webhook
+  fastify.post('/api/webhook/test', { preHandler: requireAuth }, async () => {
+    const { sendWebhookNotification } = await import('../notify.js');
+    const res = await sendWebhookNotification({
+      event: 'test',
+      accountId: 1,
+      accountLabel: '测试账号',
+      title: '🔔 雷神守护 Webhook 测试推送',
+      content: '这是一条来自雷神守护控制面板的测试消息。如果你看到了本条消息，说明 Webhook 配置与 Body 模板工作完全正常！',
+      data: {
+        elapsedHours: 2.5,
+        surplusHours: 9044.7,
+      },
+    });
+    return res;
+  });
 
     addAuditLog('config_updated', '用户更新了系统配置');
     return { success: true };

@@ -54,6 +54,91 @@ export default function App() {
   const urlParams = new URLSearchParams(window.location.search);
   const actionToken = urlParams.get('token');
   const [actionMsg, setActionMsg] = useState<{ text: string; ok: boolean } | null>(null);
+  const [testingWebhook, setTestingWebhook] = useState(false);
+
+  // Webhook 预设模板
+  const PRESET_TEMPLATES = {
+    generic: JSON.stringify(
+      {
+        event: '{{event}}',
+        title: '{{title}}',
+        message: '{{content}}',
+        actionUrl: '{{actionUrl}}',
+        actionToken: '{{actionToken}}',
+        account: '{{accountLabel}}',
+        elapsedHours: '{{elapsedHours}}',
+        surplusHours: '{{surplusHours}}',
+        timestamp: '{{timestamp}}',
+      },
+      null,
+      2
+    ),
+    feishuCard: JSON.stringify(
+      {
+        msg_type: 'interactive',
+        card: {
+          header: {
+            title: { tag: 'plain_text', content: '{{title}}' },
+            template: 'blue',
+          },
+          elements: [
+            {
+              tag: 'div',
+              text: { tag: 'lark_md', content: '{{content}}' },
+            },
+            {
+              tag: 'action',
+              actions: [
+                {
+                  tag: 'button',
+                  text: { tag: 'plain_text', content: '👉 快捷延时/暂停控制' },
+                  url: '{{actionUrl}}',
+                  type: 'primary',
+                },
+              ],
+            },
+          ],
+        },
+      },
+      null,
+      2
+    ),
+    dingtalkCard: JSON.stringify(
+      {
+        msgtype: 'actionCard',
+        actionCard: {
+          title: '{{title}}',
+          text: '### {{title}}\n\n{{content}}',
+          singleTitle: '👉 快捷延时/控制面板',
+          singleURL: '{{actionUrl}}',
+        },
+      },
+      null,
+      2
+    ),
+    wecomMarkdown: JSON.stringify(
+      {
+        msgtype: 'markdown',
+        markdown: {
+          content: '### {{title}}\n\n{{content}}\n\n[👉 点击打开延时控制面板]({{actionUrl}})',
+        },
+      },
+      null,
+      2
+    ),
+  };
+
+  async function handleTestWebhook() {
+    setTestingWebhook(true);
+    try {
+      const res = await request('/api/webhook/test', { method: 'POST' });
+      alert(res.message);
+    } catch (err: any) {
+      alert(`测试发送失败: ${err.message}`);
+    } finally {
+      setTestingWebhook(false);
+    }
+  }
 
   // 1. 初始化检查
   useEffect(() => {
@@ -654,15 +739,32 @@ export default function App() {
             </div>
           </div>
 
-          {/* Webhook 通知配置 */}
+          {/* Webhook 通知与自定义 Body 模板配置 */}
           <div className="card">
-            <h3 style={{ fontSize: 16, marginBottom: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Shield size={18} color="#10b981" /> Webhook 消息通知与交互链接
-            </h3>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+              <h3 style={{ fontSize: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Shield size={18} color="#10b981" /> Webhook 消息通知与自定义 Body 模板
+              </h3>
+              <button
+                type="button"
+                onClick={handleTestWebhook}
+                disabled={testingWebhook}
+                style={{
+                  padding: '6px 14px',
+                  background: 'var(--bg-secondary)',
+                  border: '1px solid var(--border)',
+                  color: '#34d399',
+                  fontSize: 13,
+                }}
+              >
+                {testingWebhook ? '正在发送测试...' : '🧪 发送测试 Webhook'}
+              </button>
+            </div>
+
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div>
                 <label style={{ display: 'block', fontSize: 13, marginBottom: 6, color: 'var(--text-secondary)' }}>
-                  Webhook URL 地址
+                  Webhook URL 目标地址
                 </label>
                 <input
                   type="url"
@@ -672,17 +774,108 @@ export default function App() {
                   style={{ width: '100%' }}
                 />
               </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 14 }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: 13, marginBottom: 6, color: 'var(--text-secondary)' }}>
+                    Webhook Secret / 鉴权 Token (选填)
+                  </label>
+                  <input
+                    type="text"
+                    value={config.webhook_secret || ''}
+                    onChange={(e) => setConfig({ ...config, webhook_secret: e.target.value })}
+                    placeholder="选填，用于 Authorization: Bearer 或钉钉签名"
+                    style={{ width: '100%' }}
+                  />
+                </div>
+                <div>
+                  <label style={{ display: 'block', fontSize: 13, marginBottom: 6, color: 'var(--text-secondary)' }}>
+                    自定义请求头 Headers (选填，JSON 格式)
+                  </label>
+                  <input
+                    type="text"
+                    value={config.webhook_headers || ''}
+                    onChange={(e) => setConfig({ ...config, webhook_headers: e.target.value })}
+                    placeholder='例如: {"X-Token": "secret123"}'
+                    style={{ width: '100%', fontFamily: 'monospace', fontSize: 13 }}
+                  />
+                </div>
+              </div>
+
+              {/* 自定义 Body 模板 */}
               <div>
-                <label style={{ display: 'block', fontSize: 13, marginBottom: 6, color: 'var(--text-secondary)' }}>
-                  Webhook 签名密钥 / Secret (选填)
-                </label>
-                <input
-                  type="text"
-                  value={config.webhook_secret || ''}
-                  onChange={(e) => setConfig({ ...config, webhook_secret: e.target.value })}
-                  placeholder="用于自定义 Header 鉴权或钉钉加签"
-                  style={{ width: '100%' }}
+                <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 8 }}>
+                  <label style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+                    自定义 JSON Body 模板（留空则自动按 URL 类型匹配）
+                  </label>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                    <span style={{ fontSize: 12, color: 'var(--text-muted)', alignSelf: 'center' }}>一键套用预设:</span>
+                    <button
+                      type="button"
+                      onClick={() => setConfig({ ...config, webhook_template: PRESET_TEMPLATES.generic })}
+                      style={{ padding: '3px 8px', fontSize: 11, background: 'var(--bg-secondary)', color: 'var(--text-secondary)' }}
+                    >
+                      通用 JSON
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfig({ ...config, webhook_template: PRESET_TEMPLATES.feishuCard })}
+                      style={{ padding: '3px 8px', fontSize: 11, background: 'var(--bg-secondary)', color: '#38bdf8' }}
+                    >
+                      飞书卡片
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfig({ ...config, webhook_template: PRESET_TEMPLATES.dingtalkCard })}
+                      style={{ padding: '3px 8px', fontSize: 11, background: 'var(--bg-secondary)', color: '#f59e0b' }}
+                    >
+                      钉钉卡片
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfig({ ...config, webhook_template: PRESET_TEMPLATES.wecomMarkdown })}
+                      style={{ padding: '3px 8px', fontSize: 11, background: 'var(--bg-secondary)', color: '#34d399' }}
+                    >
+                      企微 Markdown
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfig({ ...config, webhook_template: '' })}
+                      style={{ padding: '3px 8px', fontSize: 11, background: 'transparent', color: '#f87171' }}
+                    >
+                      清空 (默认)
+                    </button>
+                  </div>
+                </div>
+
+                <textarea
+                  rows={8}
+                  value={config.webhook_template || ''}
+                  onChange={(e) => setConfig({ ...config, webhook_template: e.target.value })}
+                  placeholder={`留空默认自动匹配平台。\n若自定义，可输入完整 JSON，例如：\n{\n  "msg_type": "text",\n  "content": { "text": "{{title}}\\n{{content}}\\n{{actionUrl}}" }\n}`}
+                  style={{ width: '100%', fontFamily: 'monospace', fontSize: 13, lineHeight: '1.4' }}
                 />
+
+                <div
+                  style={{
+                    marginTop: 8,
+                    padding: '8px 12px',
+                    background: 'var(--bg-secondary)',
+                    borderRadius: 6,
+                    fontSize: 12,
+                    color: 'var(--text-muted)',
+                  }}
+                >
+                  <strong style={{ color: 'var(--text-secondary)' }}>可用占位符：</strong>
+                  <code style={{ color: '#60a5fa', margin: '0 4px' }}>{'{{title}}'}</code> 标题 |
+                  <code style={{ color: '#60a5fa', margin: '0 4px' }}>{'{{content}}'}</code> 消息正文 |
+                  <code style={{ color: '#34d399', margin: '0 4px' }}>{'{{actionUrl}}'}</code> 手机延时/控制链接 |
+                  <code style={{ color: '#fbbf24', margin: '0 4px' }}>{'{{actionToken}}'}</code> 32位Hex操作Token |
+                  <code style={{ color: '#60a5fa', margin: '0 4px' }}>{'{{accountLabel}}'}</code> 账号名 |
+                  <code style={{ color: '#60a5fa', margin: '0 4px' }}>{'{{elapsedHours}}'}</code> 已加速时长(h) |
+                  <code style={{ color: '#60a5fa', margin: '0 4px' }}>{'{{surplusHours}}'}</code> 剩余时长(h) |
+                  <code style={{ color: '#60a5fa', margin: '0 4px' }}>{'{{timestamp}}'}</code> 时间戳
+                </div>
               </div>
             </div>
           </div>

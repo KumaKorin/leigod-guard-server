@@ -2,7 +2,7 @@ import { getDb, getSetting } from './db.js';
 import { generateRandomHex } from './crypto.js';
 
 export interface SendWebhookOptions {
-  event: 'ladder_warning' | 'force_pause' | 'manual_pause' | 'token_expired' | 'delay_applied';
+  event: 'ladder_warning' | 'force_pause' | 'manual_pause' | 'token_expired' | 'delay_applied' | 'test';
   accountId: number;
   accountLabel: string;
   title: string;
@@ -28,13 +28,53 @@ export function createActionToken(accountId: number): string {
 }
 
 /**
- * 发送 Webhook 通知，并附带交互式延时链接
+ * 模板引擎：将变量安全替换到 JSON 模板字符串中
  */
-export async function sendWebhookNotification(opts: SendWebhookOptions) {
+export function renderTemplate(templateStr: string, vars: Record<string, any>): any {
+  let rendered = templateStr;
+
+  for (const [key, val] of Object.entries(vars)) {
+    const regex = new RegExp(`\\{\\{\\s*${key}\\s*\\}\\}`, 'g');
+    // 如果变量是字符串，使用 JSON.stringify 编码并去掉两端双引号，确保安全嵌入 JSON
+    const safeReplacement =
+      typeof val === 'string' ? JSON.stringify(val).slice(1, -1) : typeof val === 'object' ? JSON.stringify(val) : String(val);
+    rendered = rendered.replace(regex, safeReplacement);
+  }
+
+  try {
+    return JSON.parse(rendered);
+  } catch (err: any) {
+    console.warn(`[Webhook Template] 自定义模板非合法 JSON，将按字符串包装:`, err.message);
+    return { text: rendered };
+  }
+}
+
+/**
+ * 解析用户自定义的 Headers (JSON 格式)
+ */
+function parseCustomHeaders(headersJson: string): Record<string, string> {
+  if (!headersJson || !headersJson.trim()) return {};
+  try {
+    const parsed = JSON.parse(headersJson);
+    if (typeof parsed === 'object' && parsed !== null) {
+      return parsed;
+    }
+  } catch (e: any) {
+    console.warn(`[Webhook] 自定义 Headers 解析失败:`, e.message);
+  }
+  return {};
+}
+
+/**
+ * 发送 Webhook 通知，支持自定义 JSON Body 模板
+ */
+export async function sendWebhookNotification(opts: SendWebhookOptions): Promise<{ success: boolean; message: string }> {
   const webhookUrl = getSetting('webhook_url', '').trim();
   const webhookSecret = getSetting('webhook_secret', '').trim();
+  const customTemplate = getSetting('webhook_template', '').trim();
+  const customHeadersJson = getSetting('webhook_headers', '').trim();
 
-  // 生成交互 Token
+  // 1. 生成交互 Token 与对应外网/局域网访问地址
   const actionToken = createActionToken(opts.accountId);
   const serverBase = opts.serverUrl || `http://localhost:${getSetting('port', '9178')}`;
   const actionLink = `${serverBase}/action?token=${actionToken}`;
@@ -42,78 +82,113 @@ export async function sendWebhookNotification(opts: SendWebhookOptions) {
   const messageWithAction = `${opts.content}\n\n👉 手机端快速控制/延时：${actionLink}`;
 
   if (!webhookUrl) {
-    console.log(`[Webhook] (未配置目标) ${opts.title} - ${messageWithAction}`);
-    return;
+    const msg = `[Webhook 未配置 URL] ${opts.title} - ${messageWithAction}`;
+    console.log(msg);
+    return { success: false, message: '未配置 Webhook URL' };
   }
 
-  const urlLower = webhookUrl.toLowerCase();
-  let finalUrl = webhookUrl;
-  let headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  let payload: any;
+  // 2. 准备全部模板变量
+  const templateVars: Record<string, any> = {
+    event: opts.event,
+    title: opts.title,
+    content: opts.content,
+    message: opts.content,
+    messageWithAction: messageWithAction,
+    actionUrl: actionLink,
+    actionToken: actionToken,
+    accountId: opts.accountId,
+    accountLabel: opts.accountLabel,
+    elapsedHours: opts.data?.elapsedHours || 0,
+    surplusHours: opts.data?.surplusHours || 0,
+    timestamp: Date.now(),
+    isoTime: new Date().toISOString(),
+    ...(opts.data || {}),
+  };
 
-  // 1. 飞书群机器人
-  if (urlLower.includes('open.feishu.cn')) {
-    payload = {
-      msg_type: 'text',
-      content: { text: `【${opts.title}】\n${messageWithAction}` },
-    };
+  let headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...parseCustomHeaders(customHeadersJson),
+  };
+
+  if (webhookSecret && !headers['Authorization'] && !headers['X-Webhook-Secret']) {
+    headers['Authorization'] = `Bearer ${webhookSecret}`;
+    headers['X-Webhook-Secret'] = webhookSecret;
   }
-  // 2. 钉钉群机器人
-  else if (urlLower.includes('oapi.dingtalk.com')) {
-    payload = {
-      msgtype: 'text',
-      text: { content: `【${opts.title}】\n${messageWithAction}` },
-    };
-  }
-  // 3. 企业微信群机器人
-  else if (urlLower.includes('qyapi.weixin.qq.com')) {
-    payload = {
-      msgtype: 'text',
-      text: { content: `【${opts.title}】\n${messageWithAction}` },
-    };
-  }
-  // 4. PushPlus
-  else if (urlLower.includes('pushplus.plus')) {
-    payload = {
-      title: opts.title,
-      content: messageWithAction.replace(/\n/g, '<br/>'),
-      template: 'html',
-    };
-  }
-  // 5. 自定义 HTTP Webhook
-  else {
-    if (webhookSecret) {
-      headers['Authorization'] = `Bearer ${webhookSecret}`;
-      headers['X-Webhook-Secret'] = webhookSecret;
+
+  let finalPayload: any;
+
+  // 3. 优先使用用户自定义的 Body 模板
+  if (customTemplate) {
+    finalPayload = renderTemplate(customTemplate, templateVars);
+  } else {
+    // 若未定义模板，自动按 URL 识别平台预设
+    const urlLower = webhookUrl.toLowerCase();
+
+    // 飞书群机器人
+    if (urlLower.includes('open.feishu.cn')) {
+      finalPayload = {
+        msg_type: 'text',
+        content: { text: `【${opts.title}】\n${messageWithAction}` },
+      };
     }
-    payload = {
-      event: opts.event,
-      accountId: opts.accountId,
-      accountLabel: opts.accountLabel,
-      title: opts.title,
-      message: messageWithAction,
-      actionUrl: actionLink,
-      actionToken,
-      data: opts.data || {},
-      timestamp: Date.now(),
-    };
+    // 钉钉群机器人
+    else if (urlLower.includes('oapi.dingtalk.com')) {
+      finalPayload = {
+        msgtype: 'text',
+        text: { content: `【${opts.title}】\n${messageWithAction}` },
+      };
+    }
+    // 企业微信群机器人
+    else if (urlLower.includes('qyapi.weixin.qq.com')) {
+      finalPayload = {
+        msgtype: 'text',
+        text: { content: `【${opts.title}】\n${messageWithAction}` },
+      };
+    }
+    // PushPlus
+    else if (urlLower.includes('pushplus.plus')) {
+      finalPayload = {
+        title: opts.title,
+        content: messageWithAction.replace(/\n/g, '<br/>'),
+        template: 'html',
+      };
+    }
+    // 通用 HTTP Webhook
+    else {
+      finalPayload = {
+        event: opts.event,
+        accountId: opts.accountId,
+        accountLabel: opts.accountLabel,
+        title: opts.title,
+        message: messageWithAction,
+        actionUrl: actionLink,
+        actionToken,
+        data: opts.data || {},
+        timestamp: Date.now(),
+      };
+    }
   }
 
   try {
-    const res = await fetch(finalUrl, {
+    const res = await fetch(webhookUrl, {
       method: 'POST',
       headers,
-      body: JSON.stringify(payload),
+      body: JSON.stringify(finalPayload),
       signal: AbortSignal.timeout(10000),
     });
 
+    const resText = await res.text().catch(() => '');
     if (res.ok) {
       console.log(`[Webhook] 推送成功: ${opts.title}`);
+      return { success: true, message: `推送成功 (HTTP ${res.status}): ${resText.slice(0, 100)}` };
     } else {
-      const errText = await res.text().catch(() => '');
-      console.warn(`[Webhook] 响应非 200: HTTP ${res.status} - ${errText.slice(0, 100)}`);
+      const err = `Webhook 响应非 200: HTTP ${res.status} - ${resText.slice(0, 150)}`;
+      console.warn(`[Webhook] ${err}`);
+      return { success: false, message: err };
     }
   } catch (err: any) {
-    console.error(`[Webhook] 推送失败: ${err.message}`);
+    const msg = `Webhook 网络请求失败: ${err.message}`;
+    console.error(`[Webhook] ${msg}`);
+    return { success: false, message: msg };
   }
 }
