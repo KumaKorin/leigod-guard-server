@@ -475,8 +475,8 @@ export async function registerRoutes(fastify: FastifyInstance) {
     }
   });
 
-  // 11. 立即触发一轮全局状态刷新 (需要登录)
-  fastify.post('/api/inspection/trigger', { preHandler: requireAuth }, async () => {
+  // 11. 立即触发一轮全局状态刷新 (需要登录，支持 GET 与 POST)
+  fastify.all('/api/inspection/trigger', { preHandler: requireAuth }, async () => {
     await runInspectionCycle();
     return { success: true };
   });

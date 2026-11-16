@@ -964,7 +964,7 @@ export default function App() {
           )}
 
           <button
-            onClick={() => request('/api/inspection/trigger').then(fetchDashboardData)}
+            onClick={() => request('/api/inspection/trigger', { method: 'POST' }).then(fetchDashboardData)}
             style={{
               background: 'var(--bg-secondary)',
               color: 'var(--text-primary)',
