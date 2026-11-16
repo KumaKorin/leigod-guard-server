@@ -469,9 +469,46 @@ export async function registerRoutes(fastify: FastifyInstance) {
     return { success: true, count: results.length, details: results };
   });
 
-  // 15. Webhook 交互链接验证与执行（无需主密码，凭 32 位 Hex Action Token）
-  fastify.post('/api/action/apply', async (request: FastifyRequest<{ Body: { token: string; action: string } }>, reply) => {
-    const { token, action } = request.body || {};
+  // 15. Webhook 交互链接状态查询（打开 /action 时即时校验 Token 有效性与账号状态）
+  fastify.get('/api/action/info', async (request: FastifyRequest<{ Querystring: { token?: string } }>, reply) => {
+    const token = request.query?.token;
+    if (!token) {
+      return reply.status(400).send({ valid: false, error: '缺少操作凭证 Token' });
+    }
+
+    const db = getDb();
+    const actionRow = db.prepare(`SELECT * FROM action_tokens WHERE token = ?`).get(token) as
+      | { token: string; account_id: number; expires_at: number; used: number }
+      | undefined;
+
+    if (!actionRow) {
+      return reply.status(404).send({ valid: false, error: '操作凭证无效或已被清理' });
+    }
+
+    if (actionRow.used === 1) {
+      return reply.status(400).send({ valid: false, error: '此操作链接已使用过，无法重复操作' });
+    }
+
+    if (Date.now() > actionRow.expires_at) {
+      return reply.status(400).send({ valid: false, error: '此操作链接已超时过期' });
+    }
+
+    const acc = db.prepare('SELECT * FROM accounts WHERE id = ?').get(actionRow.account_id) as LeigodAccountRow;
+    const surplusHours = acc ? (acc.pause_surplus_seconds / 3600).toFixed(1) : '0.0';
+
+    return {
+      valid: true,
+      accountLabel: acc?.label || '未知账号',
+      status: acc?.status || 'paused',
+      surplusHours,
+      recoverTime: acc?.recover_time || '',
+      expiresAt: actionRow.expires_at,
+    };
+  });
+
+  // 16. Webhook 交互链接操作执行（无需主密码，凭 32 位 Hex Action Token）
+  const handleActionApply = async (request: FastifyRequest<{ Body: { token: string; action?: string; hours?: number } }>, reply: any) => {
+    const { token, action, hours } = request.body || {};
     const db = getDb();
 
     if (!token) {
@@ -483,7 +520,7 @@ export async function registerRoutes(fastify: FastifyInstance) {
     `).get(token) as { token: string; account_id: number; expires_at: number } | undefined;
 
     if (!actionRow) {
-      return reply.status(400).send({ error: 'Token 无效或已被使用' });
+      return reply.status(400).send({ error: '操作链接无效或已被使用' });
     }
 
     if (Date.now() > actionRow.expires_at) {
@@ -491,23 +528,31 @@ export async function registerRoutes(fastify: FastifyInstance) {
     }
 
     let message = '';
-    if (action === 'delay_1h') {
+    const resolvedAction = action || (hours ? `delay_${hours}h` : 'pause_now');
+
+    if (resolvedAction === 'delay_1h' || (resolvedAction === 'delay' && hours === 1)) {
       const until = Date.now() + 1 * 3600 * 1000;
       setSetting('delayed_until', String(until));
-      message = '已成功延时 1 小时，期间将不再自动暂停！';
-    } else if (action === 'delay_2h') {
+      setSetting('delay_reason', '通过 Webhook 快捷延时 1 小时');
+      message = '已成功延时 1 小时，期间将不再自动切断暂停！';
+    } else if (resolvedAction === 'delay_2h' || (resolvedAction === 'delay' && hours === 2)) {
       const until = Date.now() + 2 * 3600 * 1000;
       setSetting('delayed_until', String(until));
-      message = '已成功延时 2 小时，期间将不再自动暂停！';
-    } else if (action === 'delay_4h') {
+      setSetting('delay_reason', '通过 Webhook 快捷延时 2 小时');
+      message = '已成功延时 2 小时，期间将不再自动切断暂停！';
+    } else if (resolvedAction === 'delay_4h' || (resolvedAction === 'delay' && hours === 4)) {
       const until = Date.now() + 4 * 3600 * 1000;
       setSetting('delayed_until', String(until));
-      message = '已成功延时 4 小时，期间将不再自动暂停！';
-    } else if (action === 'pause_now') {
+      setSetting('delay_reason', '通过 Webhook 快捷延时 4 小时');
+      message = '已成功延时 4 小时，期间将不再自动切断暂停！';
+    } else if (resolvedAction === 'pause_now' || resolvedAction === 'pause') {
       const acc = db.prepare('SELECT * FROM accounts WHERE id = ?').get(actionRow.account_id) as LeigodAccountRow;
       if (acc && acc.account_token) {
         await executePause(acc.account_token);
-        message = `已立即为【${acc.label}】暂停加速！`;
+        db.prepare(`UPDATE accounts SET status = 'paused', updated_at = ? WHERE id = ?`).run(new Date().toISOString(), acc.id);
+        message = `已立即为【${acc.label}】切断暂停加速！`;
+      } else {
+        message = '暂停失败：账号无有效 Token';
       }
     } else {
       return reply.status(400).send({ error: '未知操作指令' });
@@ -515,8 +560,11 @@ export async function registerRoutes(fastify: FastifyInstance) {
 
     // 标记 Token 已使用
     db.prepare('UPDATE action_tokens SET used = 1 WHERE token = ?').run(token);
-    addAuditLog('action_token_used', `通过 Webhook 链接执行: ${action} (${message})`, actionRow.account_id);
+    addAuditLog('action_token_used', `通过 Webhook 链接执行: ${resolvedAction} (${message})`, actionRow.account_id);
 
     return { success: true, message };
-  });
+  };
+
+  fastify.post('/api/action/apply', handleActionApply);
+  fastify.post('/api/action/execute', handleActionApply);
 }

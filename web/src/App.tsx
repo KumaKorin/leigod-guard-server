@@ -73,6 +73,15 @@ export default function App() {
   // 快捷操作 (Action Token 移动端页面)
   const [actionToken, setActionToken] = useState<string | null>(null);
   const [actionDoneMessage, setActionDoneMessage] = useState<string | null>(null);
+  const [actionChecking, setActionChecking] = useState(false);
+  const [actionInfo, setActionInfo] = useState<{
+    valid: boolean;
+    accountLabel?: string;
+    status?: string;
+    surplusHours?: string;
+    recoverTime?: string;
+    error?: string;
+  } | null>(null);
 
   // 表单状态
   const [loginPassword, setLoginPassword] = useState('');
@@ -90,6 +99,16 @@ export default function App() {
     const token = params.get('token');
     if (window.location.pathname === '/action' && token) {
       setActionToken(token);
+      setActionChecking(true);
+      request(`/api/action/info?token=${token}`)
+        .then((res) => {
+          setActionInfo(res);
+          setActionChecking(false);
+        })
+        .catch((err) => {
+          setActionInfo({ valid: false, error: err.message || '操作凭证无效或已失效' });
+          setActionChecking(false);
+        });
     }
   }, []);
 
@@ -496,11 +515,27 @@ export default function App() {
           </div>
 
           <h2 style={{ fontSize: 20, fontWeight: 600, marginBottom: 8 }}>雷神加速器 · 快捷控制</h2>
-          <p style={{ color: 'var(--text-secondary)', fontSize: 13, marginBottom: 24, lineHeight: 1.5 }}>
-            通过安全链接免密操作。请选择你要执行的动作：
-          </p>
 
-          {actionDoneMessage ? (
+          {actionChecking ? (
+            <div style={{ padding: '30px 0', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
+              <RefreshCw size={18} className="animate-spin" /> 正在校验操作凭证...
+            </div>
+          ) : actionInfo && !actionInfo.valid ? (
+            <div
+              style={{
+                background: 'rgba(239, 68, 68, 0.1)',
+                border: '1px solid rgba(239, 68, 68, 0.3)',
+                padding: '24px 16px',
+                borderRadius: 8,
+                color: '#f87171',
+                marginTop: 12,
+              }}
+            >
+              <AlertCircle size={36} style={{ margin: '0 auto 12px' }} />
+              <div style={{ fontSize: 16, fontWeight: 600, marginBottom: 6 }}>操作凭证已失效</div>
+              <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>{actionInfo.error || '该链接已超时过期或已被使用'}</div>
+            </div>
+          ) : actionDoneMessage ? (
             <div
               style={{
                 background: 'rgba(16, 185, 129, 0.1)',
@@ -508,6 +543,7 @@ export default function App() {
                 padding: '24px 16px',
                 borderRadius: 8,
                 color: '#34d399',
+                marginTop: 12,
               }}
             >
               <CheckCircle2 size={36} style={{ margin: '0 auto 12px' }} />
@@ -515,57 +551,93 @@ export default function App() {
               <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>窗口可直接关闭</div>
             </div>
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <button
-                disabled={actionLoading}
-                onClick={() => handleExecuteAction('delay', 1)}
-                style={{
-                  padding: '12px',
-                  background: 'var(--accent-primary)',
-                  color: '#fff',
-                  fontSize: 14,
-                }}
-              >
-                <Clock size={16} /> 延时 1 小时 (暂不暂停)
-              </button>
-              <button
-                disabled={actionLoading}
-                onClick={() => handleExecuteAction('delay', 2)}
-                style={{
-                  padding: '12px',
-                  background: 'var(--accent-primary)',
-                  color: '#fff',
-                  fontSize: 14,
-                }}
-              >
-                <Clock size={16} /> 延时 2 小时 (继续游戏)
-              </button>
-              <button
-                disabled={actionLoading}
-                onClick={() => handleExecuteAction('delay', 4)}
-                style={{
-                  padding: '12px',
-                  background: 'var(--accent-primary)',
-                  color: '#fff',
-                  fontSize: 14,
-                }}
-              >
-                <Clock size={16} /> 延时 4 小时 (通宵激战)
-              </button>
-              <button
-                disabled={actionLoading}
-                onClick={() => handleExecuteAction('pause')}
-                style={{
-                  padding: '12px',
-                  background: '#dc2626',
-                  color: '#fff',
-                  fontSize: 14,
-                  marginTop: 6,
-                }}
-              >
-                <Pause size={16} /> 立即切断暂停加速
-              </button>
-            </div>
+            <>
+              {actionInfo && (
+                <div
+                  style={{
+                    background: 'var(--bg-secondary)',
+                    border: '1px solid var(--border)',
+                    borderRadius: 8,
+                    padding: '10px 14px',
+                    marginBottom: 20,
+                    fontSize: 13,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                  }}
+                >
+                  <span style={{ fontWeight: 500 }}>{actionInfo.accountLabel}</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    {actionInfo.status === 'accelerating' ? (
+                      <span className="badge badge-success">
+                        <span className="badge-dot" /> 加速中
+                      </span>
+                    ) : (
+                      <span className="badge badge-warning">
+                        <span className="badge-dot" /> 已暂停
+                      </span>
+                    )}
+                    <span style={{ color: 'var(--text-muted)' }}>剩余 {actionInfo.surplusHours}h</span>
+                  </div>
+                </div>
+              )}
+
+              <p style={{ color: 'var(--text-secondary)', fontSize: 13, marginBottom: 20, lineHeight: 1.5 }}>
+                请选择你要对该账号执行的操作：
+              </p>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <button
+                  disabled={actionLoading}
+                  onClick={() => handleExecuteAction('delay', 1)}
+                  style={{
+                    padding: '12px',
+                    background: 'var(--accent-primary)',
+                    color: '#fff',
+                    fontSize: 14,
+                  }}
+                >
+                  <Clock size={16} /> 延时 1 小时 (暂不暂停)
+                </button>
+                <button
+                  disabled={actionLoading}
+                  onClick={() => handleExecuteAction('delay', 2)}
+                  style={{
+                    padding: '12px',
+                    background: 'var(--accent-primary)',
+                    color: '#fff',
+                    fontSize: 14,
+                  }}
+                >
+                  <Clock size={16} /> 延时 2 小时 (继续游戏)
+                </button>
+                <button
+                  disabled={actionLoading}
+                  onClick={() => handleExecuteAction('delay', 4)}
+                  style={{
+                    padding: '12px',
+                    background: 'var(--accent-primary)',
+                    color: '#fff',
+                    fontSize: 14,
+                  }}
+                >
+                  <Clock size={16} /> 延时 4 小时 (通宵激战)
+                </button>
+                <button
+                  disabled={actionLoading}
+                  onClick={() => handleExecuteAction('pause')}
+                  style={{
+                    padding: '12px',
+                    background: '#dc2626',
+                    color: '#fff',
+                    fontSize: 14,
+                    marginTop: 6,
+                  }}
+                >
+                  <Pause size={16} /> 立即切断暂停加速
+                </button>
+              </div>
+            </>
           )}
         </div>
       </div>
