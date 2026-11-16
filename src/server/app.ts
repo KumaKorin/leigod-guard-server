@@ -10,6 +10,21 @@ export async function createServer() {
     logger: false,
   });
 
+  // 允许空的 JSON body（避免客户端发送 Content-Type: application/json 但未带 body 时抛 FST_ERR_CTP_EMPTY_JSON_BODY）
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body: string, done) => {
+    try {
+      if (!body || body.trim() === '') {
+        done(null, {});
+        return;
+      }
+      const json = JSON.parse(body);
+      done(null, json);
+    } catch (err: any) {
+      err.statusCode = 400;
+      done(err, undefined);
+    }
+  });
+
   await app.register(cors, {
     origin: true,
   });
