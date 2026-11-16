@@ -47,6 +47,11 @@ export async function registerRoutes(fastify: FastifyInstance) {
     };
   });
 
+  // 1.1 轮询与后台主循环实时状态查询
+  fastify.get('/api/status/loop', async () => {
+    return getSchedulerState();
+  });
+
   // 2. 首次启动初始化密码
   fastify.post('/api/setup', async (request: FastifyRequest<{ Body: { password?: string } }>, reply) => {
     const existing = getSetting('master_password_hash', '');
