@@ -126,6 +126,14 @@ export default function App() {
       null,
       2
     ),
+    markdownTable: JSON.stringify(
+      {
+        message:
+          '# {{title}}\n\n> {{content}}\n\n| 监控项目 | 实时数值 |\n| :--- | :--- |\n| 🎮 账号标签 | **{{accountLabel}}** |\n| ⏱️ 连续加速 | **{{elapsedHours}} 小时** |\n| 🔋 剩余可用 | **{{surplusHours}} 小时** |\n| 🔔 事件类型 | `{{event}}` |\n\n---\n👉 **[手机端点击此处快捷延时 / 暂停加速]({{actionUrl}})**',
+      },
+      null,
+      2
+    ),
   };
 
   async function handleTestWebhook() {
@@ -810,6 +818,13 @@ export default function App() {
                   </label>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                     <span style={{ fontSize: 12, color: 'var(--text-muted)', alignSelf: 'center' }}>一键套用预设:</span>
+                    <button
+                      type="button"
+                      onClick={() => setConfig({ ...config, webhook_template: PRESET_TEMPLATES.markdownTable })}
+                      style={{ padding: '3px 8px', fontSize: 11, background: 'rgba(59, 130, 246, 0.2)', color: '#60a5fa', border: '1px solid #3b82f6' }}
+                    >
+                      # Markdown 表格
+                    </button>
                     <button
                       type="button"
                       onClick={() => setConfig({ ...config, webhook_template: PRESET_TEMPLATES.generic })}
