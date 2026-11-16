@@ -72,6 +72,7 @@ function initTables(db: any) {
     idle_interval_minutes: '30',    // 未加速/已暂停轮询间隔（分钟）
     ladder_start_hours: '2',        // 阶梯预警起始小时（从第2小时开始提醒）
     force_pause_hours: '8',         // 强制暂停阈值（默认8小时）
+    external_url: '',               // 服务对外访问根地址 (如 http://192.168.1.1:9178)
     webhook_url: '',
     webhook_secret: '',
     webhook_template: '',           // 自定义 Webhook Body 模板 (JSON 格式，支持 {{title}}, {{content}}, {{actionUrl}} 等占位符)

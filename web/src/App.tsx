@@ -772,6 +772,22 @@ export default function App() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <div>
                 <label style={{ display: 'block', fontSize: 13, marginBottom: 6, color: 'var(--text-secondary)' }}>
+                  服务对外根地址 / 局域网访问地址 (用于生成消息中的手机点击跳转链接)
+                </label>
+                <input
+                  type="url"
+                  value={config.external_url || ''}
+                  onChange={(e) => setConfig({ ...config, external_url: e.target.value })}
+                  placeholder="例如: http://192.168.1.1:9178 或 https://leigod.yourdomain.com"
+                  style={{ width: '100%' }}
+                />
+                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  请填入软路由局域网 IP、Tailscale 域名或公网域名。留空则自动检测本机局域网 IP。切勿使用 localhost，否则手机点击会无法连接！
+                </span>
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: 13, marginBottom: 6, color: 'var(--text-secondary)' }}>
                   Webhook URL 目标地址
                 </label>
                 <input

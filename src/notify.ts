@@ -1,5 +1,21 @@
+import os from 'node:os';
 import { getDb, getSetting } from './db.js';
 import { generateRandomHex } from './crypto.js';
+
+/**
+ * 自动获取本机非回环局域网 IPv4 地址
+ */
+export function getLocalIpAddress(): string {
+  const interfaces = os.networkInterfaces();
+  for (const name of Object.keys(interfaces)) {
+    for (const iface of interfaces[name] || []) {
+      if (iface.family === 'IPv4' && !iface.internal && !iface.address.startsWith('127.')) {
+        return iface.address;
+      }
+    }
+  }
+  return '127.0.0.1';
+}
 
 export interface SendWebhookOptions {
   event: 'ladder_warning' | 'force_pause' | 'manual_pause' | 'token_expired' | 'delay_applied' | 'test';
@@ -76,7 +92,12 @@ export async function sendWebhookNotification(opts: SendWebhookOptions): Promise
 
   // 1. 生成交互 Token 与对应外网/局域网访问地址
   const actionToken = createActionToken(opts.accountId);
-  const serverBase = opts.serverUrl || `http://localhost:${getSetting('port', '9178')}`;
+  let serverBase = (opts.serverUrl || getSetting('external_url', '')).trim().replace(/\/+$/, '');
+  if (!serverBase) {
+    const port = getSetting('port', '9178');
+    const localIp = getLocalIpAddress();
+    serverBase = `http://${localIp}:${port}`;
+  }
   const actionLink = `${serverBase}/action?token=${actionToken}`;
 
   const messageWithAction = `${opts.content}\n\n👉 手机端快速控制/延时：${actionLink}`;
