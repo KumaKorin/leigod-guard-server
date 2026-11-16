@@ -163,10 +163,6 @@ export async function registerRoutes(fastify: FastifyInstance) {
     return res;
   });
 
-    addAuditLog('config_updated', '用户更新了系统配置');
-    return { success: true };
-  });
-
   // 6. 获取账号列表 (需要登录)
   fastify.get('/api/accounts', { preHandler: requireAuth }, async () => {
     const db = getDb();
