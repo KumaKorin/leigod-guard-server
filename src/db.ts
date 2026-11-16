@@ -1,12 +1,66 @@
-import Database from 'better-sqlite3';
+import { createRequire } from 'node:module';
 import { serverConfig } from './config.js';
 import { generateRandomHex } from './crypto.js';
 
-let dbInstance: any = null;
+const require = createRequire(import.meta.url);
 
-export function getDb(): any {
+export interface SqliteDb {
+  exec(sql: string): void;
+  prepare(sql: string): {
+    get(...params: any[]): any;
+    all(...params: any[]): any[];
+    run(...params: any[]): { changes: number; lastInsertRowid: number | bigint };
+  };
+  pragma(sql: string): void;
+}
+
+let dbInstance: SqliteDb | null = null;
+
+function createDatabase(dbPath: string): SqliteDb {
+  // 1. 优先采用 Node 22.5+ / 24+ / 26+ 官方内置的原生 node:sqlite (零 C++ 编译，零外部原生依赖)
+  try {
+    const sqliteModule = require('node:sqlite');
+    if (sqliteModule && sqliteModule.DatabaseSync) {
+      const raw = new sqliteModule.DatabaseSync(dbPath);
+      return {
+        exec(sql: string) {
+          raw.exec(sql);
+        },
+        pragma(pragmaCmd: string) {
+          raw.exec(`PRAGMA ${pragmaCmd};`);
+        },
+        prepare(sql: string) {
+          const stmt = raw.prepare(sql);
+          return {
+            get(...params: any[]) {
+              return stmt.get(...params);
+            },
+            all(...params: any[]) {
+              return stmt.all(...params);
+            },
+            run(...params: any[]) {
+              return stmt.run(...params);
+            },
+          };
+        },
+      };
+    }
+  } catch {
+    // node:sqlite 不可用时尝试 better-sqlite3
+  }
+
+  // 2. 回退到 better-sqlite3 原生扩展
+  try {
+    const BetterSqlite = require('better-sqlite3');
+    return new BetterSqlite(dbPath);
+  } catch (err: any) {
+    throw new Error(`无法初始化 SQLite 数据库引擎: node:sqlite 与 better-sqlite3 均不可用 (${err.message})`);
+  }
+}
+
+export function getDb(): SqliteDb {
   if (!dbInstance) {
-    dbInstance = new Database(serverConfig.dbPath);
+    dbInstance = createDatabase(serverConfig.dbPath);
     dbInstance.pragma('journal_mode = WAL');
     initTables(dbInstance);
   }
