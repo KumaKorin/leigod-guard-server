@@ -1,0 +1,232 @@
+import { getDb, getSetting, setSetting, addAuditLog } from './db.js';
+import { decryptText } from './crypto.js';
+import { fetchTimeLog, executePause, loginWithPassword } from './leigod/api.js';
+import { sendWebhookNotification } from './notify.js';
+import type { LeigodAccountRow } from './leigod/types.js';
+
+let schedulerRunning = true;
+let currentLoopState = {
+  lastRunAt: '',
+  nextRunAt: '',
+  currentIntervalSeconds: 600,
+  isDelaying: false,
+};
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * 动态计算下一次休眠时长 getTimeout()
+ * - 若处于延时状态：休眠至延时结束
+ * - 若有任意账号在加速中：使用 active_interval_minutes (默认 10 分钟)
+ * - 若所有账号均已暂停：使用 idle_interval_minutes (默认 30 分钟)
+ */
+export function getTimeout(): number {
+  const now = Date.now();
+  const delayedUntil = parseInt(getSetting('delayed_until', '0'), 10);
+
+  if (delayedUntil > now) {
+    const delayRemainingMs = delayedUntil - now;
+    currentLoopState.isDelaying = true;
+    currentLoopState.currentIntervalSeconds = Math.ceil(delayRemainingMs / 1000);
+    return delayRemainingMs;
+  }
+
+  currentLoopState.isDelaying = false;
+
+  const db = getDb();
+  // 查询是否有处于加速中的账号
+  const activeCount = db.prepare(`
+    SELECT COUNT(*) as count FROM accounts
+    WHERE mode = 'guard' AND status = 'accelerating'
+  `).get() as { count: number };
+
+  let intervalMinutes: number;
+  if (activeCount && activeCount.count > 0) {
+    intervalMinutes = parseInt(getSetting('active_interval_minutes', '10'), 10);
+  } else {
+    intervalMinutes = parseInt(getSetting('idle_interval_minutes', '30'), 10);
+  }
+
+  intervalMinutes = Math.max(1, intervalMinutes);
+  currentLoopState.currentIntervalSeconds = intervalMinutes * 60;
+  return intervalMinutes * 60 * 1000;
+}
+
+export function getSchedulerState() {
+  return currentLoopState;
+}
+
+/**
+ * 单轮巡检逻辑
+ */
+export async function runInspectionCycle() {
+  currentLoopState.lastRunAt = new Date().toISOString();
+  const now = Date.now();
+
+  // 1. 检查是否在延时保护期
+  const delayedUntil = parseInt(getSetting('delayed_until', '0'), 10);
+  if (delayedUntil > now) {
+    const remainingMins = Math.ceil((delayedUntil - now) / 60000);
+    console.log(`[Scheduler] 处于用户延时保护期，剩余 ${remainingMins} 分钟，跳过巡检`);
+    return;
+  }
+
+  const db = getDb();
+  const accounts = db.prepare(`SELECT * FROM accounts WHERE mode != 'disabled'`).all() as LeigodAccountRow[];
+
+  if (accounts.length === 0) {
+    return;
+  }
+
+  const forcePauseHours = parseFloat(getSetting('force_pause_hours', '8'));
+  const ladderStartHours = parseInt(getSetting('ladder_start_hours', '2'), 10);
+
+  for (const acc of accounts) {
+    let token = acc.account_token;
+
+    // 如果没有 Token，尝试用已保存的账号密码自动换取 Token
+    if (!token && acc.phone_encrypted && acc.password_encrypted) {
+      try {
+        const phone = decryptText(acc.phone_encrypted);
+        const pass = decryptText(acc.password_encrypted);
+        if (phone && pass) {
+          console.log(`[Scheduler] [${acc.label}] 尝试通过账号密码自动获取 Token...`);
+          const loginRes = await loginWithPassword(phone, pass);
+          token = loginRes.token;
+          db.prepare(`
+            UPDATE accounts SET account_token = ?, token_expiry = ?, updated_at = ?
+            WHERE id = ?
+          `).run(token, loginRes.expiryTime, new Date().toISOString(), acc.id);
+          addAuditLog('token_refreshed', `自动获取 Token 成功: ${acc.label}`, acc.id);
+        }
+      } catch (err: any) {
+        console.warn(`[Scheduler] [${acc.label}] 自动换取 Token 失败: ${err.message}`);
+      }
+    }
+
+    if (!token) {
+      db.prepare(`UPDATE accounts SET status = 'error', error_message = '未配置有效 Token' WHERE id = ?`).run(acc.id);
+      continue;
+    }
+
+    try {
+      // 查询时长明细
+      const timeLog = await fetchTimeLog(token);
+
+      const status = timeLog.isAccelerating ? 'accelerating' : 'paused';
+      const surplusHours = (timeLog.pauseSurplusSeconds / 3600).toFixed(1);
+
+      // 守卫模式逻辑
+      if (acc.mode === 'guard') {
+        if (timeLog.isAccelerating) {
+          const currentHour = Math.floor(timeLog.elapsedHours);
+
+          // 1) 达到全局硬阈值（默认 8 小时）：强制切断暂停
+          if (timeLog.elapsedHours >= forcePauseHours) {
+            console.log(`[Scheduler] [${acc.label}] 连续加速已达 ${timeLog.elapsedHours} 小时，执行强制暂停！`);
+            const pauseRes = await executePause(token);
+
+            db.prepare(`
+              UPDATE accounts SET
+                status = 'paused',
+                last_notified_hour = 0,
+                last_checked_at = ?,
+                updated_at = ?
+              WHERE id = ?
+            `).run(new Date().toISOString(), new Date().toISOString(), acc.id);
+
+            await sendWebhookNotification({
+              event: 'force_pause',
+              accountId: acc.id,
+              accountLabel: acc.label,
+              title: `🛑 雷神加速器自动暂停 - ${acc.label}`,
+              content: `账号【${acc.label}】已连续加速达 ${timeLog.elapsedHours} 小时（超过阈值 ${forcePauseHours}h），已自动执行切断暂停！\n剩余时长：${surplusHours} 小时。`,
+              data: { elapsedHours: timeLog.elapsedHours, surplusHours },
+            });
+
+            addAuditLog('force_pause', `连续加速 ${timeLog.elapsedHours}h 触发自动暂停`, acc.id);
+            continue;
+          }
+
+          // 2) 阶梯式提醒（超过 2 小时、3 小时... 每小时推一次）
+          if (currentHour >= ladderStartHours && currentHour > (acc.last_notified_hour || 0)) {
+            console.log(`[Scheduler] [${acc.label}] 连续加速满 ${currentHour} 小时，推送阶梯提醒`);
+
+            await sendWebhookNotification({
+              event: 'ladder_warning',
+              accountId: acc.id,
+              accountLabel: acc.label,
+              title: `⏱️ 加速时长阶梯提醒 (${currentHour}h) - ${acc.label}`,
+              content: `账号【${acc.label}】已连续加速 ${currentHour} 小时。\n系统设定的封顶切断阈值为 ${forcePauseHours} 小时。\n剩余总时长：${surplusHours} 小时。\n若你仍在游戏中，可在下方链接选择延时。`,
+              data: { currentHour, forcePauseHours, surplusHours },
+            });
+
+            db.prepare(`UPDATE accounts SET last_notified_hour = ? WHERE id = ?`).run(currentHour, acc.id);
+            addAuditLog('ladder_warning', `连续加速满 ${currentHour}h 推送阶梯预警`, acc.id);
+          }
+        } else {
+          // 当前未加速，重置通知小时计数
+          if (acc.last_notified_hour > 0) {
+            db.prepare(`UPDATE accounts SET last_notified_hour = 0 WHERE id = ?`).run(acc.id);
+          }
+        }
+      }
+
+      // 更新账号实时状态到数据库
+      db.prepare(`
+        UPDATE accounts SET
+          status = ?,
+          recover_time = ?,
+          pause_surplus_seconds = ?,
+          last_checked_at = ?,
+          error_message = '',
+          updated_at = ?
+        WHERE id = ?
+      `).run(
+        status,
+        timeLog.recoverTime,
+        timeLog.pauseSurplusSeconds,
+        new Date().toISOString(),
+        new Date().toISOString(),
+        acc.id
+      );
+    } catch (err: any) {
+      console.error(`[Scheduler] [${acc.label}] 巡检异常: ${err.message}`);
+      db.prepare(`
+        UPDATE accounts SET status = 'error', error_message = ?, updated_at = ? WHERE id = ?
+      `).run(err.message, new Date().toISOString(), acc.id);
+
+      if (err.isTokenExpired) {
+        await sendWebhookNotification({
+          event: 'token_expired',
+          accountId: acc.id,
+          accountLabel: acc.label,
+          title: `⚠️ Token 失效提醒 - ${acc.label}`,
+          content: `账号【${acc.label}】的雷神登录 Token 已失效，请打开 Control Panel 重新换取或填入新 Token！`,
+        });
+      }
+    }
+  }
+}
+
+/**
+ * 启动调度主循环 (while true + getTimeout)
+ */
+export async function startSchedulerLoop() {
+  console.log(`[Scheduler] 守护主循环已启动 (while true)`);
+
+  while (schedulerRunning) {
+    try {
+      await runInspectionCycle();
+    } catch (err: any) {
+      console.error(`[Scheduler] 循环周期出现未捕获异常:`, err);
+    }
+
+    const timeoutMs = getTimeout();
+    const nextTime = new Date(Date.now() + timeoutMs);
+    currentLoopState.nextRunAt = nextTime.toISOString();
+    console.log(`[Scheduler] 下次巡检时间: ${nextTime.toLocaleTimeString()} (${Math.round(timeoutMs / 60000)} 分钟后)`);
+
+    await sleep(timeoutMs);
+  }
+}

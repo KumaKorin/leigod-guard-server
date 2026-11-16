@@ -1,0 +1,126 @@
+import Database from 'better-sqlite3';
+import { serverConfig } from './config.js';
+import { generateRandomHex } from './crypto.js';
+
+let dbInstance: any = null;
+
+export function getDb(): any {
+  if (!dbInstance) {
+    dbInstance = new Database(serverConfig.dbPath);
+    dbInstance.pragma('journal_mode = WAL');
+    initTables(dbInstance);
+  }
+  return dbInstance;
+}
+
+function initTables(db: any) {
+  // 1. 系统设置表 (单键值对)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS system_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+
+  // 2. 账号表 (支持多账号、AES加密存储密码、多种模式)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS accounts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      label TEXT NOT NULL,
+      phone_encrypted TEXT NOT NULL,
+      password_encrypted TEXT DEFAULT '',
+      account_token TEXT DEFAULT '',
+      token_expiry TEXT DEFAULT '',
+      mode TEXT NOT NULL DEFAULT 'guard', -- guard(守卫模式自动暂停), pause_only(仅手动/API暂停), disabled(禁用)
+      status TEXT DEFAULT 'unknown',       -- accelerating(加速中), paused(已暂停), error(错误)
+      recover_time TEXT DEFAULT '',
+      pause_surplus_seconds INTEGER DEFAULT 0,
+      last_checked_at TEXT DEFAULT '',
+      last_notified_hour INTEGER DEFAULT 0,
+      error_message TEXT DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+
+  // 3. Webhook 交互操作临时 Token 表
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS action_tokens (
+      token TEXT PRIMARY KEY,
+      account_id INTEGER,
+      expires_at INTEGER NOT NULL,
+      used INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+  `);
+
+  // 4. 操作与监控日志表
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      account_id INTEGER,
+      event TEXT NOT NULL,
+      message TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+  `);
+
+  // 写入默认设置（若不存在）
+  const defaultSettings: Record<string, string> = {
+    active_interval_minutes: '10',  // 加速中轮询间隔（分钟）
+    idle_interval_minutes: '30',    // 未加速/已暂停轮询间隔（分钟）
+    ladder_start_hours: '2',        // 阶梯预警起始小时（从第2小时开始提醒）
+    force_pause_hours: '8',         // 强制暂停阈值（默认8小时）
+    webhook_url: '',
+    webhook_secret: '',
+    hmac_secret: generateRandomHex(16), // 自动生成默认的 32 位 Hex 本地鉴权密钥
+    delayed_until: '0',             // 延时截止时间戳（毫秒）
+    delay_reason: '',
+  };
+
+  const getStmt = db.prepare('SELECT value FROM system_settings WHERE key = ?');
+  const insertStmt = db.prepare('INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)');
+
+  for (const [key, value] of Object.entries(defaultSettings)) {
+    const existing = getStmt.get(key);
+    if (!existing) {
+      insertStmt.run(key, value, new Date().toISOString());
+    }
+  }
+}
+
+// 辅助函数：读写系统设置
+export function getSetting(key: string, defaultValue = ''): string {
+  const db = getDb();
+  const row = db.prepare('SELECT value FROM system_settings WHERE key = ?').get(key) as { value: string } | undefined;
+  return row ? row.value : defaultValue;
+}
+
+export function setSetting(key: string, value: string) {
+  const db = getDb();
+  db.prepare(`
+    INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `).run(key, value, new Date().toISOString());
+}
+
+export function getAllSettings(): Record<string, string> {
+  const db = getDb();
+  const rows = db.prepare('SELECT key, value FROM system_settings').all() as Array<{ key: string; value: string }>;
+  const map: Record<string, string> = {};
+  for (const r of rows) {
+    map[r.key] = r.value;
+  }
+  return map;
+}
+
+export function addAuditLog(event: string, message: string, accountId?: number) {
+  const db = getDb();
+  db.prepare('INSERT INTO audit_logs (account_id, event, message, created_at) VALUES (?, ?, ?, ?)').run(
+    accountId ?? null,
+    event,
+    message,
+    new Date().toISOString()
+  );
+}
