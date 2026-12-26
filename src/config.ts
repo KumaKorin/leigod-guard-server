@@ -2,47 +2,69 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-const ENV_PATH = path.resolve(process.cwd(), '.env');
+function loadEnvFile(envPath: string, envMap: Map<string, string>) {
+  if (!fs.existsSync(envPath)) return '';
+  try {
+    const content = fs.readFileSync(envPath, 'utf-8');
+    const lines = content.split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx > 0) {
+        const k = trimmed.slice(0, eqIdx).trim();
+        let v = trimmed.slice(eqIdx + 1).trim();
+        if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+          v = v.slice(1, -1);
+        }
+        if (!envMap.has(k)) {
+          envMap.set(k, v);
+        }
+        if (process.env[k] === undefined) {
+          process.env[k] = v;
+        }
+      }
+    }
+    return content;
+  } catch (err: any) {
+    console.warn(`[Config] 读取 ${envPath} 失败:`, err.message);
+    return '';
+  }
+}
 
 /**
- * 加载或初始化 .env
+ * 加载或初始化 .env 与持久化目录 DATA_DIR
  * 要求：
- * - 若 .env 不存在，创建包含 PORT、AES_KEY 及可选认证配置注释示例的文件
+ * - 若设置 DATA_DIR（如 Docker /app/data），数据库与自动生成的 .env 均保存在 DATA_DIR 中，重建容器不丢失密钥
  * - 若 .env 已存在但缺少 AES_KEY / PORT，仅追加缺失字段，绝不覆盖用户已有配置（如 ADMIN_TOKEN / PASSPORT_*）
  */
 export function initConfig() {
-  let envContent = '';
+  const cwd = process.cwd();
+  const rootEnvPath = path.resolve(cwd, '.env');
   const envMap = new Map<string, string>();
-  const envExists = fs.existsSync(ENV_PATH);
 
-  if (envExists) {
-    try {
-      envContent = fs.readFileSync(ENV_PATH, 'utf-8');
-      const lines = envContent.split(/\r?\n/);
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith('#')) continue;
-        const eqIdx = trimmed.indexOf('=');
-        if (eqIdx > 0) {
-          const k = trimmed.slice(0, eqIdx).trim();
-          let v = trimmed.slice(eqIdx + 1).trim();
-          if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
-            v = v.slice(1, -1);
-          }
-          envMap.set(k, v);
-          if (process.env[k] === undefined) {
-            process.env[k] = v;
-          }
-        }
-      }
-    } catch (err: any) {
-      console.warn(`[Config] 读取 .env 失败:`, err.message);
-    }
+  // 1. 先加载工作目录 .env（允许在其中设置 DATA_DIR）
+  const rootEnvContent = loadEnvFile(rootEnvPath, envMap);
+
+  // 2. 解析持久化目录 DATA_DIR
+  const rawDataDir = (process.env.DATA_DIR || '').trim();
+  const dataDir = rawDataDir ? path.resolve(rawDataDir) : cwd;
+  if (rawDataDir && !fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true });
   }
+
+  // 3. 若 DATA_DIR 与 cwd 不同，同时加载 DATA_DIR/.env（优先级低于已有 process.env）
+  const dataEnvPath = path.join(dataDir, '.env');
+  const writableEnvPath = rawDataDir ? dataEnvPath : rootEnvPath;
+  const writableEnvExists = fs.existsSync(writableEnvPath);
+  const writableEnvContent =
+    dataDir !== cwd
+      ? loadEnvFile(dataEnvPath, envMap)
+      : rootEnvContent;
 
   const linesToAppend: string[] = [];
 
-  // 1. 检查 AES_KEY
+  // 4. 检查 AES_KEY
   let aesKey = envMap.get('AES_KEY') || process.env.AES_KEY;
   if (!aesKey) {
     // 生成 32 个 hex 字符（16字节 AES-128 密钥）
@@ -50,10 +72,10 @@ export function initConfig() {
     envMap.set('AES_KEY', aesKey);
     process.env.AES_KEY = aesKey;
     linesToAppend.push(`AES_KEY=${aesKey}`);
-    console.log(`[Config] 首次启动，已自动生成 32 位 Hex AES 密钥并写入 .env`);
+    console.log(`[Config] 首次启动，已自动生成 32 位 Hex AES 密钥并写入 ${writableEnvPath}`);
   }
 
-  // 2. 检查 PORT (默认 9178)
+  // 5. 检查 PORT (默认 9178)
   let port = envMap.get('PORT') || process.env.PORT;
   if (!port) {
     port = '9178';
@@ -62,7 +84,7 @@ export function initConfig() {
     linesToAppend.push(`PORT=${port}`);
   }
 
-  if (!envExists) {
+  if (!writableEnvExists) {
     const lines = [
       '# ========================================================',
       '# 雷神加速器智能守护服务端 (Leigod Guard Server)',
@@ -83,17 +105,18 @@ export function initConfig() {
       '# PASSPORT_ALLOWED_SUBJECTS=',
       '',
     ];
-    fs.writeFileSync(ENV_PATH, lines.join('\n'), 'utf-8');
+    fs.writeFileSync(writableEnvPath, lines.join('\n'), 'utf-8');
   } else if (linesToAppend.length > 0) {
-    const needsLeadingNewline = envContent.length > 0 && !envContent.endsWith('\n');
+    const needsLeadingNewline = writableEnvContent.length > 0 && !writableEnvContent.endsWith('\n');
     const suffix = `${needsLeadingNewline ? '\n' : ''}${linesToAppend.join('\n')}\n`;
-    fs.appendFileSync(ENV_PATH, suffix, 'utf-8');
+    fs.appendFileSync(writableEnvPath, suffix, 'utf-8');
   }
 
   return {
     port: parseInt(process.env.PORT || '9178', 10),
     aesKey: process.env.AES_KEY as string,
-    dbPath: path.resolve(process.cwd(), 'leigod_guard.db'),
+    dataDir,
+    dbPath: path.join(dataDir, 'leigod_guard.db'),
     adminToken: (process.env.ADMIN_TOKEN || process.env.MASTER_TOKEN || '').trim(),
     passport: {
       appId: (process.env.PASSPORT_APP_ID || '').trim(),

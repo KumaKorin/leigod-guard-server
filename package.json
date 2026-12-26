@@ -8,8 +8,13 @@
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
     "build:ui": "cd web && npm install && npm run build",
+    "embed:ui": "node scripts/embed-ui.mjs",
     "build:server": "tsc",
-    "build": "npm run build:ui && npm run build:server"
+    "build": "npm run build:ui && npm run embed:ui && npm run build:server",
+    "build:bun": "npm run build:ui && npm run embed:ui && bun build --compile src/index.ts --outfile release/leigod-guard-server",
+    "build:bun:linux-x64": "npm run build:ui && npm run embed:ui && bun build --compile --target=bun-linux-x64 src/index.ts --outfile release/leigod-guard-server-linux-x64",
+    "build:bun:linux-arm64": "npm run build:ui && npm run embed:ui && bun build --compile --target=bun-linux-arm64 src/index.ts --outfile release/leigod-guard-server-linux-arm64",
+    "build:bun:win-x64": "npm run build:ui && npm run embed:ui && bun build --compile --target=bun-windows-x64 src/index.ts --outfile release/leigod-guard-server-windows-x64.exe"
   },
   "keywords": [
     "leigod",

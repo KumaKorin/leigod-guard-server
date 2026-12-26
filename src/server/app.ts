@@ -4,6 +4,16 @@ import fastifyStatic from '@fastify/static';
 import path from 'node:path';
 import fs from 'node:fs';
 import { registerRoutes } from './routes.js';
+import { EMBEDDED_UI_ASSETS } from './embeddedUi.generated.js';
+
+const isBunCompiledBinary =
+  typeof (globalThis as any).Bun !== 'undefined' &&
+  Boolean(
+    process.argv[1] &&
+      (process.argv[1].startsWith('/$bunfs/') ||
+        process.argv[1].startsWith('B:/~BUN/') ||
+        process.argv[1].startsWith('B:\\~BUN\\'))
+  );
 
 export async function createServer() {
   const app = Fastify({
@@ -11,7 +21,7 @@ export async function createServer() {
   });
 
   // 允许空的 JSON body（避免客户端发送 Content-Type: application/json 但未带 body 时抛 FST_ERR_CTP_EMPTY_JSON_BODY）
-  app.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body: string, done) => {
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body: string, done) => {
     try {
       if (!body || body.trim() === '') {
         done(null, {});
@@ -32,7 +42,9 @@ export async function createServer() {
 
   await registerRoutes(app);
 
-  // 托管前端静态资源 (优先检查 web/dist，次选 public)
+  // 托管前端静态资源：
+  // 1. 非 Bun 单文件模式优先从磁盘读取 (web/dist 或 public)
+  // 2. Bun 单文件模式或磁盘缺失时直接从二进制内嵌资源提供服务
   const distPaths = [
     path.resolve(process.cwd(), 'web/dist'),
     path.resolve(process.cwd(), 'public'),
@@ -41,12 +53,16 @@ export async function createServer() {
   ];
 
   let staticRoot = '';
-  for (const p of distPaths) {
-    if (fs.existsSync(p)) {
-      staticRoot = p;
-      break;
+  if (!isBunCompiledBinary) {
+    for (const p of distPaths) {
+      if (fs.existsSync(p)) {
+        staticRoot = p;
+        break;
+      }
     }
   }
+
+  const embeddedEntries = Object.entries(EMBEDDED_UI_ASSETS);
 
   if (staticRoot) {
     await app.register(fastifyStatic, {
@@ -54,7 +70,7 @@ export async function createServer() {
       prefix: '/',
     });
 
-    // SPA 路由兜底：非 /api 开头的 GET 请求全部重定向到 index.html
+    // SPA 路由兜底：非 /api 开头的 GET 请求全部返回 index.html
     app.setNotFoundHandler((request, reply) => {
       if (request.raw.url && !request.raw.url.startsWith('/api')) {
         const indexPath = path.join(staticRoot, 'index.html');
@@ -64,9 +80,67 @@ export async function createServer() {
       }
       reply.status(404).send({ error: 'Not Found' });
     });
+  } else if (embeddedEntries.length > 0) {
+    const assetMap = new Map<string, { mime: string; buffer: Buffer }>();
+    for (const [assetPath, asset] of embeddedEntries) {
+      assetMap.set(assetPath, {
+        mime: asset.mime,
+        buffer: Buffer.from(asset.base64, 'base64'),
+      });
+    }
+
+    app.setNotFoundHandler((request, reply) => {
+      const rawUrl = request.raw.url || '/';
+      const cleanPath = rawUrl.split('?')[0] || '/';
+
+      if (cleanPath.startsWith('/api')) {
+        return reply.status(404).send({ error: 'Not Found' });
+      }
+
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        return reply.status(404).send({ error: 'Not Found' });
+      }
+
+      let decodedPath = cleanPath;
+      try {
+        decodedPath = decodeURIComponent(cleanPath);
+      } catch {
+        return reply.status(400).send({ error: 'Bad Request' });
+      }
+
+      const targetPath = decodedPath === '/' ? '/index.html' : decodedPath;
+      const exactAsset = assetMap.get(targetPath);
+
+      if (exactAsset) {
+        reply.header('Content-Type', exactAsset.mime);
+        reply.header(
+          'Cache-Control',
+          targetPath.startsWith('/assets/')
+            ? 'public, max-age=31536000, immutable'
+            : 'no-cache'
+        );
+        if (request.method === 'HEAD') {
+          return reply.code(200).send();
+        }
+        return reply.code(200).send(exactAsset.buffer);
+      }
+
+      // SPA 路由回退
+      const indexAsset = assetMap.get('/index.html');
+      if (indexAsset) {
+        reply.header('Content-Type', indexAsset.mime);
+        reply.header('Cache-Control', 'no-cache');
+        if (request.method === 'HEAD') {
+          return reply.code(200).send();
+        }
+        return reply.code(200).send(indexAsset.buffer);
+      }
+
+      return reply.status(404).send({ error: 'Not Found' });
+    });
   } else {
     // 若未构建前端产物，默认显示简易指引
-    app.get('/', async (req, reply) => {
+    app.get('/', async (_req, reply) => {
       reply.type('text/html').send(`
         <!DOCTYPE html>
         <html>

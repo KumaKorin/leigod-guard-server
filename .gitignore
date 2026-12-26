@@ -1,5 +1,9 @@
 node_modules/
 dist/
+release/
+.bun-cache/
+data/
+.update-backups/
 .env
 *.db
 *.db-journal

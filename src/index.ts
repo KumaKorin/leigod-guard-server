@@ -1,5 +1,5 @@
 import { serverConfig } from './config.js';
-import { getDb, getEffectiveMasterToken } from './db.js';
+import { getDb, getEffectiveMasterToken, getSqliteEngineName } from './db.js';
 import { getEffectivePassportConfig } from './auth/passport.js';
 import { createServer } from './server/app.js';
 import { startSchedulerLoop } from './scheduler.js';
@@ -11,7 +11,7 @@ async function main() {
 
   // 1. 初始化 SQLite 数据库与表
   getDb();
-  console.log(`[DB] SQLite 数据库已就绪: ${serverConfig.dbPath}`);
+  console.log(`[DB] SQLite 数据库已就绪 (引擎: ${getSqliteEngineName()}): ${serverConfig.dbPath}`);
 
   // 1.1 输出当前认证模式
   const passportCfg = getEffectivePassportConfig();

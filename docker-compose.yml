@@ -1,0 +1,24 @@
+services:
+  leigod-guard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: leigod-guard-server
+    restart: unless-stopped
+    ports:
+      - "${PORT:-9178}:9178"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - PORT=9178
+      - DATA_DIR=/app/data
+      - TZ=${TZ:-Asia/Shanghai}
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9178/api/status >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

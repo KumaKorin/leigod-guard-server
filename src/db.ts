@@ -14,14 +14,56 @@ export interface SqliteDb {
   pragma(sql: string): void;
 }
 
+const isBunRuntime =
+  typeof (globalThis as any).Bun !== 'undefined' ||
+  Boolean((process.versions as Record<string, string | undefined>)?.bun);
+
 let dbInstance: SqliteDb | null = null;
+let activeEngineName = 'uninitialized';
+
+export function getSqliteEngineName(): string {
+  return activeEngineName;
+}
 
 function createDatabase(dbPath: string): SqliteDb {
-  // 1. 优先采用 Node 22.5+ / 24+ / 26+ 官方内置的原生 node:sqlite (零 C++ 编译，零外部原生依赖)
+  // 1. 检测到 Bun 运行时 -> 自动导入原生 bun:sqlite
+  if (isBunRuntime) {
+    const bunSqlite = require('bun:sqlite');
+    const raw = new bunSqlite.Database(dbPath);
+    activeEngineName = 'bun:sqlite';
+    return {
+      exec(sql: string) {
+        raw.exec(sql);
+      },
+      pragma(pragmaCmd: string) {
+        raw.exec(`PRAGMA ${pragmaCmd};`);
+      },
+      prepare(sql: string) {
+        const stmt = raw.prepare(sql);
+        return {
+          get(...params: any[]) {
+            // bun:sqlite 查无记录时返回 null，统一规范为 undefined 以与 node:sqlite 保持一致
+            const row = stmt.get(...params);
+            return row === null ? undefined : row;
+          },
+          all(...params: any[]) {
+            return stmt.all(...params);
+          },
+          run(...params: any[]) {
+            return stmt.run(...params);
+          },
+        };
+      },
+    };
+  }
+
+  // 2. Node.js 运行时 -> 优先使用内置原生 node:sqlite (Node 22.5+ / 24+ / 26+)
   try {
-    const sqliteModule = require('node:sqlite');
+    const nodeSqliteId = ['node', 'sqlite'].join(':');
+    const sqliteModule = require(nodeSqliteId);
     if (sqliteModule && sqliteModule.DatabaseSync) {
       const raw = new sqliteModule.DatabaseSync(dbPath);
+      activeEngineName = 'node:sqlite';
       return {
         exec(sql: string) {
           raw.exec(sql);
@@ -46,12 +88,14 @@ function createDatabase(dbPath: string): SqliteDb {
       };
     }
   } catch {
-    // node:sqlite 不可用时尝试 better-sqlite3
+    // node:sqlite 不可用时尝试回退 better-sqlite3
   }
 
-  // 2. 回退到 better-sqlite3 原生扩展
+  // 3. 旧版 Node 回退到 better-sqlite3（动态拼接模块名，避免 Bun 单文件编译时尝试打包原生 .node 扩展）
   try {
-    const BetterSqlite = require('better-sqlite3');
+    const fallbackPkg = ['better', 'sqlite3'].join('-');
+    const BetterSqlite = require(fallbackPkg);
+    activeEngineName = 'better-sqlite3';
     return new BetterSqlite(dbPath);
   } catch (err: any) {
     throw new Error(`无法初始化 SQLite 数据库引擎: node:sqlite 与 better-sqlite3 均不可用 (${err.message})`);

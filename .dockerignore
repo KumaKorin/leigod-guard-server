@@ -1,0 +1,13 @@
+node_modules
+web/node_modules
+dist
+release
+.git
+.env
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+data
+.update-backups
+*.log

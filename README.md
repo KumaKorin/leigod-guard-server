@@ -34,13 +34,55 @@
 
 ## 🚀 快速启动 (软路由 / 服务器)
 
-### 方式一：直接使用 Node.js 运行
-
-需要环境：Node.js >= 20（推荐 Node.js 22+）
+### 方式一：Docker Compose 部署（推荐，配合自动更新脚本）
 
 ```bash
-# 1. 克隆或解压到软路由目录
-cd /opt/leigod-guard-server
+git clone https://github.com/KumaKorin/leigod-guard-server.git
+cd leigod-guard-server
+docker compose up -d --build
+```
+
+- 数据（`leigod_guard.db`）与自动生成的 `.env`（含 `AES_KEY`）默认持久化在 `./data/`，重建容器不会丢失密钥或数据。
+- 若需固定 `ADMIN_TOKEN`、配置 `PASSPORT_*` 或修改 `TZ`/`PORT`，建议写入根目录 `.env`（不要直接改仓库跟踪的 `docker-compose.yml`），也可使用未跟踪的 `docker-compose.override.yml`。
+
+#### 一键 / 定时自动更新 (`scripts/update.sh`)
+
+```bash
+chmod +x scripts/update.sh
+./scripts/update.sh                 # 自动检测模式（docker 或 binary）
+./scripts/update.sh --mode docker   # 拉取 GitHub 最新代码并执行 docker compose up -d --build
+./scripts/update.sh --mode binary --service leigod-guard  # 编译 Bun 单文件并原子替换重启
+```
+
+示例 `crontab -e`（每天凌晨 4 点自动检查并更新）：
+
+```cron
+0 4 * * * /opt/leigod-guard-server/scripts/update.sh --dir /opt/leigod-guard-server --mode docker >> /var/log/leigod-guard-update.log 2>&1
+```
+
+### 方式二：Bun 单文件二进制（自动使用 `bun:sqlite`）
+
+项目已支持运行时自动识别数据库引擎：
+- **Bun 运行时**：自动导入原生 `bun:sqlite`
+- **Node.js 运行时**：自动使用内置 `node:sqlite`（旧版 Node 回退 `better-sqlite3`）
+
+```bash
+npm run build:bun             # 当前平台单文件 -> release/leigod-guard-server
+npm run build:bun:linux-x64   # 交叉编译 Linux x64
+npm run build:bun:linux-arm64 # 交叉编译 Linux ARM64（软路由）
+npm run build:bun:win-x64     # 交叉编译 Windows x64
+```
+
+前端静态资源会通过 `scripts/embed-ui.mjs` 内嵌进二进制，运行时无需携带 `web/dist` 或 `public/` 目录；设置环境变量 `DATA_DIR` 可指定数据库与 `.env` 的持久化目录。
+
+### 方式三：直接使用 Node.js 运行
+
+需要环境：Node.js >= 22.5（推荐 Node.js 24+，内置 `node:sqlite`）
+
+```bash
+# 1. 克隆仓库
+git clone https://github.com/KumaKorin/leigod-guard-server.git
+cd leigod-guard-server
 
 # 2. 安装依赖并构建前端 SPA
 npm install
@@ -99,6 +141,11 @@ leigod-guard-server/
 ├── tsconfig.json
 ├── .env                  # 首次启动自动生成 AES_KEY
 ├── leigod_guard.db       # SQLite 数据库（自动持久化配置与账号状态）
+├── Dockerfile            # 多阶段构建 Bun 单文件镜像
+├── docker-compose.yml    # Docker Compose 部署编排
+├── scripts/
+│   ├── embed-ui.mjs      # 将前端静态资源内嵌为 TS 模块供 Bun 编译
+│   └── update.sh         # GitHub 自动拉取、备份并重建/原子替换脚本
 ├── src/
 │   ├── index.ts          # 程序入口：启动 Fastify 与守护主循环
 │   ├── config.ts         # 环境变量加载与 AES 密钥自生成
