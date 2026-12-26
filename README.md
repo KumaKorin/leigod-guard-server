@@ -19,9 +19,10 @@
   - 推送到 Webhook（飞书/钉钉/企微/PushPlus/自定义 API）的消息附带一次性 32 位 Hex 签名链接；
   - 手机点开即显示大按钮面板：【延时 1 小时】【延时 2 小时】【延时 4 小时】【立即切断】，单手 1 秒搞定。
 - 🔒 **全流程高安全标准**：
-  - `.env` 首次运行自动生成 32 位 Hex（16 字节）AES 密钥；
-  - 数据库内所有雷神账号、密码均经 **AES-128-GCM** 加密后落库；
-  - 首次运行面板强制初始化管理密码与 Master Token；
+  - `.env` 首次运行自动生成 32 位 Hex（16 字节）AES 密钥（不会覆盖已有环境变量）；
+  - 数据库内所有雷神账号、密码及 Passport `introspect_token` / `app_secret` 均经 **AES-128-GCM** 加密后落库；
+  - 支持 **MIAOMC Passport 统一认证**（`@miaomc/passport-node-sdk` `v1.1.0+` `/api/v1/oauth/*` 协议）：连接后前端登录页仅展示 Passport 登录；未连接时前端登录页仅展示 **Token 登录**；
+  - 服务端采用不透明 `HttpOnly` Cookie 会话、3 分钟短缓存校验、主体一致性校验、并发加锁静默轮换、吊销 Fail-Closed 及可选 `subject_id` 白名单；
   - 本地游戏电脑向软路由通信采用 **HMAC-SHA256 签名鉴权 + 防重放时间戳**。
 - 🌐 **严格模拟 Microsoft Edge 浏览器**：
   - 包含最新 Edge UA、`sec-ch-ua`、`sec-ch-ua-platform` 与跨域头，配合双域名容灾（`webapi.leigod.com` 与 `webapi.nn.com`）。
@@ -49,10 +50,31 @@ npm run build
 npm start
 ```
 
-服务启动后，在局域网内用浏览器打开：
+首次启动后在局域网内用浏览器打开：
 👉 `http://<软路由IP>:9178`
 
-首次打开会自动弹出 **“设置管理密码”** 界面，输入你的面板密码即可完成初始化。
+### 登录认证模式（二选一自动切换）
+
+- **未连接 MIAOMC Passport（默认）**：登录页仅展示 **Token 登录**。首次启动会自动生成 32 位 Hex 访问 Token 并打印在启动日志中；也可在 `.env` 中设置 `ADMIN_TOKEN=<你的Token>` 固定该值。
+- **已连接 MIAOMC Passport**：登录页仅展示 **使用 MIAOMC Passport 登录** 按钮，Token 登录表单会自动隐藏。
+
+#### 接入 MIAOMC Passport（`v1.1.0+`）
+
+支持两种配置方式（环境变量优先）：
+
+1. **环境变量配置（推荐，写入 `.env` 后重启）**：
+   ```env
+   PASSPORT_APP_ID=<应用 UUID>
+   PASSPORT_APP_SECRET=<64 位十六进制密钥>
+   PASSPORT_API_BASE=https://passport.miaomc.cn/api/v1
+   # 选填：留空则根据 external_url 或当前访问域名自动推导 /api/auth/passport/callback
+   PASSPORT_CALLBACK_URL=http://192.168.1.1:9178/api/auth/passport/callback
+   # 选填：仅允许指定 subject_id 登录（逗号分隔）
+   PASSPORT_ALLOWED_SUBJECTS=
+   ```
+2. **控制面板配置**：使用 Token 登录后进入 **「策略与阈值配置 → MIAOMC Passport 统一认证」** 填写 App ID / App Secret 并勾选启用。
+
+> ⚠️ 请务必前往 MIAOMC Passport 开放平台将 `<你的访问地址>/api/auth/passport/callback` 添加到应用的回调白名单（`callback_urls`）中。
 
 ---
 
@@ -88,6 +110,8 @@ leigod-guard-server/
 │   │   ├── api.ts        # 模拟 Edge 浏览器的雷神 Web API 客户端
 │   │   ├── sign.ts       # 雷神官方 MD5 请求签名算法
 │   │   └── types.ts      # 接口与数据模型类型定义
+│   ├── auth/
+│   │   └── passport.ts   # MIAOMC Passport v1.1.0+ SDK 接入、会话校验与静默轮换
 │   └── server/
 │       ├── app.ts        # Fastify 实例、CORS 与静态托管
 │       └── routes.ts     # 控制面板 API、本地 HMAC 暂停 API、交互动作路由

@@ -29,11 +29,18 @@ export async function request(path: string, options: RequestInit = {}) {
   const res = await fetch(`${API_BASE}${path}`, {
     ...options,
     headers,
+    credentials: 'same-origin',
   });
 
-  if (res.status === 401 && !path.includes('/api/login') && !path.includes('/api/setup')) {
+  const isAuthBypassPath =
+    path.includes('/api/login') ||
+    path.includes('/api/setup') ||
+    path.includes('/api/status') ||
+    path.includes('/api/auth/');
+
+  if (res.status === 401 && !isAuthBypassPath) {
     clearToken();
-    window.location.reload();
+    window.dispatchEvent(new Event('leigod-auth-expired'));
     throw new Error('未授权或登录已过期');
   }
 

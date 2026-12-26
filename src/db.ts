@@ -120,6 +120,22 @@ function initTables(db: any) {
     );
   `);
 
+  // 5. MIAOMC Passport 服务端会话表 (仅向浏览器下发随机不透明 Session ID，introspect_token AES 加密落库)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS passport_sessions (
+      session_hash TEXT PRIMARY KEY,
+      introspect_token_encrypted TEXT NOT NULL,
+      subject_id TEXT NOT NULL,
+      subject_type TEXT NOT NULL,
+      subject_name TEXT NOT NULL,
+      required_data_json TEXT DEFAULT '',
+      last_verified_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+
   // 迁移新增字段（差分与告警去重，若已存在自动忽略）
   const columnsToAdd = [
     'ALTER TABLE accounts ADD COLUMN consecutive_fails INTEGER DEFAULT 0',
@@ -150,6 +166,13 @@ function initTables(db: any) {
     webhook_template: '',           // 自定义 Webhook Body 模板 (JSON 格式，支持 {{title}}, {{content}}, {{actionUrl}} 等占位符)
     webhook_headers: '',            // 自定义 Webhook 请求头 (JSON 格式)
     hmac_secret: generateRandomHex(16), // 自动生成默认的 32 位 Hex 本地鉴权密钥
+    master_token: serverConfig.adminToken || generateRandomHex(16), // Token 登录凭证（支持 ADMIN_TOKEN 覆盖）
+    passport_enabled: '0',          // 面板配置是否启用 MIAOMC Passport
+    passport_app_id: '',            // MIAOMC Passport App ID (UUID)
+    passport_app_secret_encrypted: '', // AES-128-GCM 加密保存的 App Secret
+    passport_api_base: 'https://passport.miaomc.cn/api/v1',
+    passport_callback_url: '',      // 自定义回调地址（留空则自动推导）
+    passport_allowed_subjects: '',  // 允许登录的 subject_id 白名单（逗号分隔，留空不限制）
     delayed_until: '0',             // 延时截止时间戳（毫秒）
     delay_reason: '',
   };
@@ -162,6 +185,15 @@ function initTables(db: any) {
     if (!existing) {
       insertStmt.run(key, value, new Date().toISOString());
     }
+  }
+
+  // 兼容旧数据库：若 master_token 为空，补发随机 Token
+  const currentMasterToken = getStmt.get('master_token') as { value: string } | undefined;
+  if (!currentMasterToken || !currentMasterToken.value) {
+    db.prepare(`
+      INSERT INTO system_settings (key, value, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `).run('master_token', serverConfig.adminToken || generateRandomHex(16), new Date().toISOString());
   }
 }
 
@@ -188,6 +220,10 @@ export function getAllSettings(): Record<string, string> {
     map[r.key] = r.value;
   }
   return map;
+}
+
+export function getEffectiveMasterToken(): string {
+  return serverConfig.adminToken || getSetting('master_token', '');
 }
 
 export function addAuditLog(event: string, message: string, accountId?: number) {

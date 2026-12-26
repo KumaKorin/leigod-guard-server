@@ -27,6 +27,7 @@ export async function createServer() {
 
   await app.register(cors, {
     origin: true,
+    credentials: true,
   });
 
   await registerRoutes(app);

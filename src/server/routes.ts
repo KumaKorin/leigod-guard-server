@@ -1,5 +1,13 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import { getDb, getSetting, setSetting, getAllSettings, addAuditLog } from '../db.js';
+import { serverConfig } from '../config.js';
+import {
+  getDb,
+  getSetting,
+  setSetting,
+  getAllSettings,
+  getEffectiveMasterToken,
+  addAuditLog,
+} from '../db.js';
 import {
   hashPassword,
   generateRandomHex,
@@ -7,40 +15,106 @@ import {
   encryptText,
   decryptText,
 } from '../crypto.js';
+import {
+  DEFAULT_PASSPORT_API_BASE,
+  SESSION_COOKIE_NAME,
+  UUID_REGEX,
+  buildSessionCookie,
+  clearAllPassportSessions,
+  completePassportCallback,
+  deletePassportSession,
+  getEffectivePassportConfig,
+  isSecureRequest,
+  normalizeCallbackUrl,
+  parseCookies,
+  resetPassportClientCache,
+  resolveSuggestedCallbackUrl,
+  startPassportLogin,
+  timingSafeStringEqual,
+  verifyPassportSession,
+  type PassportSessionUser,
+} from '../auth/passport.js';
 import { getSchedulerState, runInspectionCycle, wakeScheduler } from '../scheduler.js';
-import { executePause, executeRecover, fetchTimeLog, loginWithPassword, sendSmsCode, loginWithSms } from '../leigod/api.js';
+import { executePause, executeRecover, fetchTimeLog, loginWithPassword } from '../leigod/api.js';
 import type { LeigodAccountRow } from '../leigod/types.js';
 
-// 中间件：校验面板登录态 Token
-function requireAuth(request: FastifyRequest, reply: FastifyReply, done: (err?: Error) => void) {
+export interface AuthContext {
+  authenticated: boolean;
+  method: 'passport' | 'token' | null;
+  user: PassportSessionUser | null;
+}
+
+async function resolveAuth(request: FastifyRequest, reply: FastifyReply): Promise<AuthContext> {
+  const cookies = parseCookies(request.headers.cookie);
+  const sessionId = cookies[SESSION_COOKIE_NAME];
+
+  if (sessionId) {
+    const verifyRes = await verifyPassportSession(sessionId);
+    if (verifyRes.valid && verifyRes.user) {
+      return {
+        authenticated: true,
+        method: 'passport',
+        user: verifyRes.user,
+      };
+    }
+    // 清除浏览器中已失效/被吊销的会话 Cookie
+    reply.header(
+      'Set-Cookie',
+      buildSessionCookie('', { maxAgeSeconds: 0, secure: isSecureRequest(request) })
+    );
+  }
+
   const authHeader = request.headers.authorization;
-  const masterToken = getSetting('master_token', '');
+  const bearer = authHeader?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
+  const queryToken =
+    typeof (request.query as any)?.token === 'string'
+      ? (request.query as any).token.trim()
+      : '';
+  const candidate = bearer || queryToken;
+  const masterToken = getEffectiveMasterToken();
 
-  if (!masterToken) {
-    reply.status(401).send({ error: '系统尚未初始化' });
-    return;
+  if (candidate && masterToken && timingSafeStringEqual(candidate, masterToken)) {
+    return {
+      authenticated: true,
+      method: 'token',
+      user: null,
+    };
   }
 
-  const token = authHeader?.replace(/^Bearer\s+/i, '') || (request.query as any)?.token;
-  if (!token || token !== masterToken) {
-    reply.status(401).send({ error: '未授权或登录已过期' });
-    return;
-  }
+  return {
+    authenticated: false,
+    method: null,
+    user: null,
+  };
+}
 
-  done();
+// Fastify v5 异步 preHandler：支持 Passport HttpOnly Cookie 或 Bearer Token 鉴权
+async function requireAuth(request: FastifyRequest, reply: FastifyReply) {
+  const auth = await resolveAuth(request, reply);
+  if (!auth.authenticated) {
+    return reply.status(401).send({ error: '未授权或登录已过期' });
+  }
+  (request as FastifyRequest & { auth?: AuthContext }).auth = auth;
 }
 
 export async function registerRoutes(fastify: FastifyInstance) {
-  // 1. 系统初始化状态查询
-  fastify.get('/api/status', async () => {
-    const masterPasswordHash = getSetting('master_password_hash', '');
-    const isInitialized = Boolean(masterPasswordHash);
+  // 1. 系统与认证状态查询（不主动探测 Passport 远端，避免限流）
+  fastify.get('/api/status', async (request, reply) => {
+    const passportCfg = getEffectivePassportConfig();
+    const auth = await resolveAuth(request, reply);
     const loopState = getSchedulerState();
     const delayedUntil = parseInt(getSetting('delayed_until', '0'), 10);
     const now = Date.now();
 
     return {
-      initialized: isInitialized,
+      initialized: true,
+      auth: {
+        mode: passportCfg.enabled ? 'passport' : 'token',
+        passportEnabled: passportCfg.enabled,
+        authenticated: auth.authenticated,
+        authMethod: auth.method,
+        user: auth.user,
+      },
       isDelaying: delayedUntil > now,
       delayRemainingMinutes: delayedUntil > now ? Math.ceil((delayedUntil - now) / 60000) : 0,
       loopState,
@@ -52,56 +126,112 @@ export async function registerRoutes(fastify: FastifyInstance) {
     return getSchedulerState();
   });
 
-  // 2. 首次启动初始化密码
-  fastify.post('/api/setup', async (request: FastifyRequest<{ Body: { password?: string } }>, reply) => {
-    const existing = getSetting('master_password_hash', '');
-    if (existing) {
-      return reply.status(400).send({ error: '系统已完成初始化，不能重复设置' });
-    }
-
-    const { password } = request.body || {};
-    if (!password || password.length < 6) {
-      return reply.status(400).send({ error: '密码长度至少需 6 位' });
-    }
-
-    const salt = generateRandomHex(16);
-    const hash = hashPassword(password, salt);
-    const masterToken = generateRandomHex(16); // 32 位 Hex
-
-    setSetting('master_password_hash', hash);
-    setSetting('master_password_salt', salt);
-    setSetting('master_token', masterToken);
-
-    addAuditLog('setup', '系统完成首次管理密码初始化');
-
-    return { success: true, token: masterToken };
+  // 2. 兼容旧版初始化接口：现已自动初始化 Token / 支持 Passport
+  fastify.post('/api/setup', async (_request, reply) => {
+    return reply.status(400).send({ error: '系统已自动初始化，请直接使用 Token 或 MIAOMC Passport 登录' });
   });
 
-  // 3. 登录面板
-  fastify.post('/api/login', async (request: FastifyRequest<{ Body: { password?: string } }>, reply) => {
-    const { password } = request.body || {};
-    const masterPasswordHash = getSetting('master_password_hash', '');
-    const salt = getSetting('master_password_salt', '');
-    const masterToken = getSetting('master_token', '');
+  // 3. Token 登录面板（兼容旧版管理员密码哈希）
+  fastify.post(
+    '/api/login',
+    async (request: FastifyRequest<{ Body: { token?: string; password?: string } }>, reply) => {
+      const body = request.body || {};
+      const input = String(body.token ?? body.password ?? '').trim();
+      const masterToken = getEffectiveMasterToken();
+      const masterPasswordHash = getSetting('master_password_hash', '');
+      const salt = getSetting('master_password_salt', '');
 
-    if (!masterPasswordHash) {
-      return reply.status(400).send({ error: '系统未初始化，请先设置密码' });
+      if (!input) {
+        return reply.status(400).send({ error: '请输入访问 Token' });
+      }
+
+      const tokenMatched = Boolean(masterToken && timingSafeStringEqual(input, masterToken));
+      const legacyPasswordMatched = Boolean(
+        masterPasswordHash && timingSafeStringEqual(hashPassword(input, salt), masterPasswordHash)
+      );
+
+      if (tokenMatched || legacyPasswordMatched) {
+        return { success: true, token: masterToken };
+      }
+
+      return reply.status(401).send({ error: '访问 Token 错误' });
     }
+  );
 
-    // 支持输入密码 或 直接输入 master_token 登录
-    const inputHash = hashPassword(password || '', salt);
-    if (inputHash === masterPasswordHash || password === masterToken) {
-      return { success: true, token: masterToken };
+  // 3.1 登出（清除 Passport 服务端会话与 Cookie）
+  fastify.post('/api/auth/logout', async (request, reply) => {
+    const cookies = parseCookies(request.headers.cookie);
+    const sessionId = cookies[SESSION_COOKIE_NAME];
+    if (sessionId) {
+      const deleted = deletePassportSession(sessionId);
+      if (deleted) {
+        addAuditLog('passport_logout', '用户已退出 MIAOMC Passport 会话');
+      }
     }
-
-    return reply.status(401).send({ error: '密码错误' });
+    reply.header(
+      'Set-Cookie',
+      buildSessionCookie('', { maxAgeSeconds: 0, secure: isSecureRequest(request) })
+    );
+    return { success: true };
   });
+
+  // 3.2 发起 MIAOMC Passport 登录 (POST 返回 redirectUrl)
+  fastify.post('/api/auth/passport/login', async (request, reply) => {
+    try {
+      const { redirectUrl } = await startPassportLogin(request);
+      return { success: true, redirectUrl };
+    } catch (err: any) {
+      return reply.status(err.statusCode || 502).send({ error: err.message || '发起 Passport 登录失败' });
+    }
+  });
+
+  // 3.3 发起 MIAOMC Passport 登录 (GET 直接 302 跳转)
+  fastify.get('/api/auth/passport/login', async (request, reply) => {
+    try {
+      const { redirectUrl } = await startPassportLogin(request);
+      return reply.redirect(redirectUrl);
+    } catch (err: any) {
+      return reply.redirect(`/?auth_error=${encodeURIComponent(err.message || '发起 Passport 登录失败')}`);
+    }
+  });
+
+  // 3.4 MIAOMC Passport 授权回调
+  fastify.get(
+    '/api/auth/passport/callback',
+    async (request: FastifyRequest<{ Querystring: { 'passport-ticket'?: string } }>, reply) => {
+      const rawTicket = request.query?.['passport-ticket'];
+      const ticket = typeof rawTicket === 'string' ? rawTicket.trim() : '';
+
+      if (!ticket) {
+        return reply.redirect(`/?auth_error=${encodeURIComponent('缺少 passport-ticket 回调参数')}`);
+      }
+
+      try {
+        const { sessionId, maxAgeSeconds } = await completePassportCallback(ticket);
+        reply.header(
+          'Set-Cookie',
+          buildSessionCookie(sessionId, {
+            maxAgeSeconds,
+            secure: isSecureRequest(request),
+          })
+        );
+        return reply.redirect('/');
+      } catch (err: any) {
+        return reply.redirect(`/?auth_error=${encodeURIComponent(err.message || 'MIAOMC Passport 登录失败')}`);
+      }
+    }
+  );
 
   // 4. 获取所有配置项 (需要登录)
-  fastify.get('/api/config', { preHandler: requireAuth }, async () => {
+  fastify.get('/api/config', { preHandler: requireAuth }, async (request) => {
     const all = getAllSettings();
-    const ladderStartMin = parseInt(all.ladder_start_minutes || '', 10) || Math.round(parseFloat(all.ladder_start_hours || '2') * 60);
-    const forcePauseMin = parseInt(all.force_pause_minutes || '', 10) || Math.round(parseFloat(all.force_pause_hours || '8') * 60);
+    const passportCfg = getEffectivePassportConfig();
+    const ladderStartMin =
+      parseInt(all.ladder_start_minutes || '', 10) ||
+      Math.round(parseFloat(all.ladder_start_hours || '2') * 60);
+    const forcePauseMin =
+      parseInt(all.force_pause_minutes || '', 10) ||
+      Math.round(parseFloat(all.force_pause_hours || '8') * 60);
 
     return {
       active_interval_minutes: parseInt(all.active_interval_minutes || '10', 10),
@@ -117,50 +247,181 @@ export async function registerRoutes(fastify: FastifyInstance) {
       webhook_template: all.webhook_template || '',
       webhook_headers: all.webhook_headers || '',
       hmac_secret: all.hmac_secret || '',
+      master_token: getEffectiveMasterToken(),
+      token_from_env: Boolean(serverConfig.adminToken),
+      passport_source: passportCfg.source,
+      passport_enabled: passportCfg.enabled,
+      passport_db_enabled: all.passport_enabled === '1',
+      passport_app_id: passportCfg.appId,
+      passport_has_secret:
+        passportCfg.source === 'env'
+          ? Boolean(serverConfig.passport.appSecret)
+          : Boolean(all.passport_app_secret_encrypted && decryptText(all.passport_app_secret_encrypted).trim()),
+      passport_api_base: passportCfg.apiBase,
+      passport_callback_url: passportCfg.callbackUrl,
+      passport_suggested_callback_url: resolveSuggestedCallbackUrl(request),
+      passport_allowed_subjects:
+        passportCfg.source === 'env' && serverConfig.passport.allowedSubjects
+          ? serverConfig.passport.allowedSubjects
+          : all.passport_allowed_subjects || '',
+      passport_allowed_subjects_from_env: Boolean(
+        passportCfg.source === 'env' && serverConfig.passport.allowedSubjects
+      ),
+      passport_callback_from_env: Boolean(
+        passportCfg.source === 'env' && serverConfig.passport.callbackUrl
+      ),
       delayed_until: parseInt(all.delayed_until || '0', 10),
       delay_reason: all.delay_reason || '',
     };
   });
 
   // 5. 更新配置项 (需要登录)
-  fastify.post('/api/config', { preHandler: requireAuth }, async (request: FastifyRequest<{ Body: Record<string, any> }>) => {
-    const body = request.body || {};
-    const allowedKeys = [
-      'active_interval_minutes',
-      'idle_interval_minutes',
-      'ladder_start_minutes',
-      'force_pause_minutes',
-      'ladder_start_hours',
-      'force_pause_hours',
-      'max_fail_count',
-      'external_url',
-      'webhook_url',
-      'webhook_secret',
-      'webhook_template',
-      'webhook_headers',
-      'hmac_secret',
-    ];
+  fastify.post(
+    '/api/config',
+    { preHandler: requireAuth },
+    async (request: FastifyRequest<{ Body: Record<string, any> }>, reply) => {
+      const body = request.body || {};
+      const currentPassportCfg = getEffectivePassportConfig();
 
-    for (const key of allowedKeys) {
-      if (body[key] !== undefined) {
-        setSetting(key, String(body[key]));
+      // 先校验 Passport 配置（数据库模式下）
+      const prevDbEnabled = getSetting('passport_enabled', '0') === '1';
+      const prevAppId = getSetting('passport_app_id', '').trim();
+      const prevSecretEnc = getSetting('passport_app_secret_encrypted', '');
+      const prevSecretPlain = decryptText(prevSecretEnc).trim();
+      const prevApiBase = (
+        getSetting('passport_api_base', DEFAULT_PASSPORT_API_BASE).trim() || DEFAULT_PASSPORT_API_BASE
+      ).replace(/\/+$/, '');
+
+      let shouldSavePassportDb = false;
+      let nextDbEnabled = prevDbEnabled;
+      let nextAppId = prevAppId;
+      let nextApiBase = prevApiBase;
+      let nextSecretInput = '';
+
+      if (currentPassportCfg.source === 'db') {
+        const hasPassportField =
+          body.passport_db_enabled !== undefined ||
+          body.passport_enabled !== undefined ||
+          body.passport_app_id !== undefined ||
+          body.passport_app_secret !== undefined ||
+          body.passport_api_base !== undefined ||
+          body.passport_callback_url !== undefined ||
+          body.passport_allowed_subjects !== undefined;
+
+        if (hasPassportField) {
+          shouldSavePassportDb = true;
+          const rawEnabled =
+            body.passport_db_enabled !== undefined ? body.passport_db_enabled : body.passport_enabled;
+          if (rawEnabled !== undefined) {
+            nextDbEnabled = rawEnabled === true || rawEnabled === '1' || rawEnabled === 1 || rawEnabled === 'true';
+          }
+          if (body.passport_app_id !== undefined) {
+            nextAppId = String(body.passport_app_id || '').trim();
+          }
+          if (body.passport_api_base !== undefined) {
+            nextApiBase = (String(body.passport_api_base || '').trim() || DEFAULT_PASSPORT_API_BASE).replace(/\/+$/, '');
+          }
+          if (body.passport_app_secret !== undefined) {
+            nextSecretInput = String(body.passport_app_secret || '').trim();
+          }
+
+          if (nextDbEnabled) {
+            if (!UUID_REGEX.test(nextAppId)) {
+              return reply.status(400).send({ error: '启用 MIAOMC Passport 时，App ID 必须为合法的 UUID 格式' });
+            }
+            if (!nextSecretInput && !prevSecretPlain) {
+              return reply.status(400).send({ error: '启用 MIAOMC Passport 时，必须填写 App Secret' });
+            }
+          }
+        }
       }
-    }
 
-    // 修改管理密码
-    if (body.new_password) {
-      const salt = generateRandomHex(16);
-      const hash = hashPassword(body.new_password, salt);
-      const newToken = generateRandomHex(16);
-      setSetting('master_password_hash', hash);
-      setSetting('master_password_salt', salt);
-      setSetting('master_token', newToken);
-      return { success: true, newToken };
-    }
+      const allowedKeys = [
+        'active_interval_minutes',
+        'idle_interval_minutes',
+        'ladder_start_minutes',
+        'force_pause_minutes',
+        'ladder_start_hours',
+        'force_pause_hours',
+        'max_fail_count',
+        'external_url',
+        'webhook_url',
+        'webhook_secret',
+        'webhook_template',
+        'webhook_headers',
+        'hmac_secret',
+      ];
 
-    addAuditLog('config_updated', '用户更新了系统配置');
-    return { success: true };
-  });
+      for (const key of allowedKeys) {
+        if (body[key] !== undefined) {
+          setSetting(key, String(body[key]));
+        }
+      }
+
+      if (currentPassportCfg.source === 'db' && shouldSavePassportDb) {
+        setSetting('passport_enabled', nextDbEnabled ? '1' : '0');
+        setSetting('passport_app_id', nextAppId);
+        setSetting('passport_api_base', nextApiBase);
+        if (nextSecretInput) {
+          setSetting('passport_app_secret_encrypted', encryptText(nextSecretInput));
+        }
+        if (body.passport_callback_url !== undefined) {
+          setSetting('passport_callback_url', normalizeCallbackUrl(String(body.passport_callback_url || '')));
+        }
+        if (body.passport_allowed_subjects !== undefined) {
+          setSetting('passport_allowed_subjects', String(body.passport_allowed_subjects || '').trim());
+        }
+
+        const credsChanged =
+          nextAppId !== prevAppId ||
+          nextApiBase !== prevApiBase ||
+          Boolean(nextSecretInput && nextSecretInput !== prevSecretPlain);
+        const disabledNow = prevDbEnabled && !nextDbEnabled;
+
+        if (credsChanged || disabledNow || nextDbEnabled !== prevDbEnabled) {
+          resetPassportClientCache();
+        }
+        if (credsChanged || disabledNow) {
+          clearAllPassportSessions();
+        }
+      } else if (currentPassportCfg.source === 'env') {
+        if (body.passport_callback_url !== undefined && !serverConfig.passport.callbackUrl) {
+          setSetting('passport_callback_url', normalizeCallbackUrl(String(body.passport_callback_url || '')));
+        }
+        if (body.passport_allowed_subjects !== undefined && !serverConfig.passport.allowedSubjects) {
+          setSetting('passport_allowed_subjects', String(body.passport_allowed_subjects || '').trim());
+        }
+      }
+
+      // 重置面板访问 Token
+      if (body.regenerate_token === true) {
+        if (serverConfig.adminToken) {
+          return reply.status(400).send({
+            error: '当前访问 Token 由环境变量 ADMIN_TOKEN 控制，无法在面板重置',
+          });
+        }
+        const newToken = generateRandomHex(16);
+        setSetting('master_token', newToken);
+        addAuditLog('token_regenerated', '用户重置了控制面板访问 Token');
+        return { success: true, newToken };
+      }
+
+      // 兼容旧版修改管理密码请求
+      if (body.new_password) {
+        const salt = generateRandomHex(16);
+        const hash = hashPassword(body.new_password, salt);
+        const newToken = generateRandomHex(16);
+        setSetting('master_password_hash', hash);
+        setSetting('master_password_salt', salt);
+        setSetting('master_token', newToken);
+        addAuditLog('token_regenerated', '用户更新管理密码并重置了访问 Token');
+        return { success: true, newToken };
+      }
+
+      addAuditLog('config_updated', '用户更新了系统配置');
+      return { success: true };
+    }
+  );
 
   // 5.1 测试发送 Webhook
   fastify.post('/api/webhook/test', { preHandler: requireAuth }, async () => {
@@ -235,7 +496,7 @@ export async function registerRoutes(fastify: FastifyInstance) {
           surplusSeconds = timeLog.pauseSurplusSeconds;
           status = timeLog.isAccelerating ? 'accelerating' : 'paused';
           recoverTime = timeLog.recoverTime || '';
-        } catch (e) {
+        } catch {
           // ignore
         }
       }
@@ -278,7 +539,7 @@ export async function registerRoutes(fastify: FastifyInstance) {
           surplusSeconds = timeLog.pauseSurplusSeconds;
           status = timeLog.isAccelerating ? 'accelerating' : 'paused';
           recoverTime = timeLog.recoverTime || '';
-        } catch (e) {
+        } catch {
           // ignore
         }
       }

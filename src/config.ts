@@ -6,16 +6,19 @@ const ENV_PATH = path.resolve(process.cwd(), '.env');
 
 /**
  * 加载或初始化 .env
- * 要求：.env 只保留初始必要选项，启动时如果不存在 AES_KEY，自动生成 32 个 hex 字符（16字节）写入 .env
+ * 要求：
+ * - 若 .env 不存在，创建包含 PORT、AES_KEY 及可选认证配置注释示例的文件
+ * - 若 .env 已存在但缺少 AES_KEY / PORT，仅追加缺失字段，绝不覆盖用户已有配置（如 ADMIN_TOKEN / PASSPORT_*）
  */
 export function initConfig() {
   let envContent = '';
   const envMap = new Map<string, string>();
+  const envExists = fs.existsSync(ENV_PATH);
 
-  if (fs.existsSync(ENV_PATH)) {
+  if (envExists) {
     try {
       envContent = fs.readFileSync(ENV_PATH, 'utf-8');
-      const lines = envContent.split('\n');
+      const lines = envContent.split(/\r?\n/);
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith('#')) continue;
@@ -27,7 +30,9 @@ export function initConfig() {
             v = v.slice(1, -1);
           }
           envMap.set(k, v);
-          process.env[k] = v;
+          if (process.env[k] === undefined) {
+            process.env[k] = v;
+          }
         }
       }
     } catch (err: any) {
@@ -35,7 +40,7 @@ export function initConfig() {
     }
   }
 
-  let modified = false;
+  const linesToAppend: string[] = [];
 
   // 1. 检查 AES_KEY
   let aesKey = envMap.get('AES_KEY') || process.env.AES_KEY;
@@ -44,7 +49,7 @@ export function initConfig() {
     aesKey = crypto.randomBytes(16).toString('hex');
     envMap.set('AES_KEY', aesKey);
     process.env.AES_KEY = aesKey;
-    modified = true;
+    linesToAppend.push(`AES_KEY=${aesKey}`);
     console.log(`[Config] 首次启动，已自动生成 32 位 Hex AES 密钥并写入 .env`);
   }
 
@@ -54,10 +59,10 @@ export function initConfig() {
     port = '9178';
     envMap.set('PORT', port);
     process.env.PORT = port;
-    modified = true;
+    linesToAppend.push(`PORT=${port}`);
   }
 
-  if (modified) {
+  if (!envExists) {
     const lines = [
       '# ========================================================',
       '# 雷神加速器智能守护服务端 (Leigod Guard Server)',
@@ -66,14 +71,37 @@ export function initConfig() {
       `PORT=${port}`,
       `AES_KEY=${aesKey}`,
       '',
+      '# 可选：固定管理访问 Token（未配置 Passport 时用于面板 Token 登录；留空则自动生成并保存在 SQLite）',
+      '# ADMIN_TOKEN=',
+      '',
+      '# 可选：MIAOMC Passport 统一认证（v1.1.0+ /api/v1/oauth/* 协议）',
+      '# 配置 PASSPORT_APP_ID 与 PASSPORT_APP_SECRET 后，前端登录页将仅展示 Passport 登录',
+      '# PASSPORT_APP_ID=',
+      '# PASSPORT_APP_SECRET=',
+      '# PASSPORT_API_BASE=https://passport.miaomc.cn/api/v1',
+      '# PASSPORT_CALLBACK_URL=http://127.0.0.1:9178/api/auth/passport/callback',
+      '# PASSPORT_ALLOWED_SUBJECTS=',
+      '',
     ];
     fs.writeFileSync(ENV_PATH, lines.join('\n'), 'utf-8');
+  } else if (linesToAppend.length > 0) {
+    const needsLeadingNewline = envContent.length > 0 && !envContent.endsWith('\n');
+    const suffix = `${needsLeadingNewline ? '\n' : ''}${linesToAppend.join('\n')}\n`;
+    fs.appendFileSync(ENV_PATH, suffix, 'utf-8');
   }
 
   return {
     port: parseInt(process.env.PORT || '9178', 10),
     aesKey: process.env.AES_KEY as string,
     dbPath: path.resolve(process.cwd(), 'leigod_guard.db'),
+    adminToken: (process.env.ADMIN_TOKEN || process.env.MASTER_TOKEN || '').trim(),
+    passport: {
+      appId: (process.env.PASSPORT_APP_ID || '').trim(),
+      appSecret: (process.env.PASSPORT_APP_SECRET || '').trim(),
+      apiBase: (process.env.PASSPORT_API_BASE || 'https://passport.miaomc.cn/api/v1').trim(),
+      callbackUrl: (process.env.PASSPORT_CALLBACK_URL || '').trim(),
+      allowedSubjects: (process.env.PASSPORT_ALLOWED_SUBJECTS || '').trim(),
+    },
   };
 }
 

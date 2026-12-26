@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { request, setToken, clearToken, getToken } from './api';
+import React, { useState, useEffect, useCallback } from 'react';
+import { request, setToken, clearToken } from './api';
 import {
   ShieldCheck,
   Clock,
@@ -23,7 +23,20 @@ import {
   EyeOff,
   Layers,
   Send,
+  UserCheck,
 } from 'lucide-react';
+
+interface AuthState {
+  mode: 'passport' | 'token';
+  passportEnabled: boolean;
+  authenticated: boolean;
+  authMethod: 'passport' | 'token' | null;
+  user: {
+    subjectId: string;
+    subjectType: string;
+    subjectName: string;
+  } | null;
+}
 
 function formatLocalNextTime(isoStr?: string, ms?: number) {
   if (!isoStr && !ms) return '计算中...';
@@ -80,6 +93,11 @@ function formatLogEvent(event?: string) {
     account_deleted: { label: '删除账号', badge: 'badge-error' },
     delay_set: { label: '设置延时', badge: 'badge-warning' },
     delay_cleared: { label: '清除延时', badge: 'badge-info' },
+    token_regenerated: { label: 'Token 重置', badge: 'badge-warning' },
+    passport_login: { label: 'Passport 登录', badge: 'badge-success' },
+    passport_login_denied: { label: 'Passport 拒绝', badge: 'badge-danger' },
+    passport_logout: { label: 'Passport 登出', badge: 'badge-muted' },
+    passport_token_rotated: { label: '会话轮换', badge: 'badge-info' },
     consecutive_fails: { label: '请求异常', badge: 'badge-error' },
     recovered: { label: '状态恢复', badge: 'badge-success' },
   };
@@ -88,8 +106,16 @@ function formatLogEvent(event?: string) {
 
 export default function App() {
   const [initChecked, setInitChecked] = useState(false);
-  const [isInitialized, setIsInitialized] = useState(true);
-  const [isLoggedIn, setIsLoggedIn] = useState(Boolean(getToken()));
+  const [authState, setAuthState] = useState<AuthState>({
+    mode: 'token',
+    passportEnabled: false,
+    authenticated: false,
+    authMethod: null,
+    user: null,
+  });
+  const [isLoggedIn, setIsLoggedIn] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [passportRedirecting, setPassportRedirecting] = useState(false);
   const [loopState, setLoopState] = useState<any>(null);
 
   // 导航 Tab: 'accounts' | 'settings' | 'logs'
@@ -110,6 +136,20 @@ export default function App() {
     webhook_template: '',
     webhook_headers: '',
     hmac_secret: '',
+    master_token: '',
+    token_from_env: false,
+    passport_source: 'db',
+    passport_enabled: false,
+    passport_db_enabled: false,
+    passport_app_id: '',
+    passport_app_secret: '',
+    passport_has_secret: false,
+    passport_api_base: 'https://passport.miaomc.cn/api/v1',
+    passport_callback_url: '',
+    passport_suggested_callback_url: '',
+    passport_allowed_subjects: '',
+    passport_allowed_subjects_from_env: false,
+    passport_callback_from_env: false,
     delayed_until: 0,
     delay_reason: '',
   });
@@ -145,16 +185,20 @@ export default function App() {
   } | null>(null);
 
   // 表单状态
-  const [loginPassword, setLoginPassword] = useState('');
-  const [setupPassword, setSetupPassword] = useState('');
-  const [setupPasswordConfirm, setSetupPasswordConfirm] = useState('');
-  const [newMasterPassword, setNewMasterPassword] = useState('');
+  const [loginToken, setLoginToken] = useState('');
+  const [showLoginToken, setShowLoginToken] = useState(false);
+  const [showMasterToken, setShowMasterToken] = useState(false);
+  const [showPassportSecret, setShowPassportSecret] = useState(false);
   const [copiedHmac, setCopiedHmac] = useState(false);
+  const [copiedMasterToken, setCopiedMasterToken] = useState(false);
+  const [copiedCallbackUrl, setCopiedCallbackUrl] = useState(false);
+  const [copiedSubjectId, setCopiedSubjectId] = useState(false);
   const [testingWebhook, setTestingWebhook] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
+  const [regeneratingToken, setRegeneratingToken] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
 
-  // 检查 URL 是否带 action token
+  // 检查 URL 是否带 action token 或 auth_error
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const token = params.get('token');
@@ -170,27 +214,61 @@ export default function App() {
           setActionInfo({ valid: false, error: err.message || '操作凭证无效或已失效' });
           setActionChecking(false);
         });
+      return;
+    }
+
+    const errMsg = params.get('auth_error');
+    if (errMsg) {
+      setAuthError(errMsg);
+      params.delete('auth_error');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', nextUrl);
     }
   }, []);
 
-  // 检查初始化状态
-  useEffect(() => {
-    checkStatus();
-  }, []);
-
-  async function checkStatus() {
+  const checkStatus = useCallback(async () => {
     try {
       const res = await request('/api/status');
-      setIsInitialized(res.initialized);
-      setInitChecked(true);
-      if (res.initialized && isLoggedIn && !actionToken) {
-        fetchDashboardData();
+      const nextAuth: AuthState = res.auth || {
+        mode: 'token',
+        passportEnabled: false,
+        authenticated: false,
+        authMethod: null,
+        user: null,
+      };
+      setAuthState(nextAuth);
+      setIsLoggedIn(Boolean(nextAuth.authenticated));
+      if (res.loopState) {
+        setLoopState(res.loopState);
       }
+      setInitChecked(true);
     } catch (err: any) {
       console.error(err);
       setInitChecked(true);
     }
-  }
+  }, []);
+
+  // 检查登录与认证模式状态
+  useEffect(() => {
+    checkStatus();
+  }, [checkStatus]);
+
+  // 监听会话失效事件（避免直接 reload 导致死循环）
+  useEffect(() => {
+    const onAuthExpired = () => {
+      setIsLoggedIn(false);
+      setAuthState((prev) => ({
+        ...prev,
+        authenticated: false,
+        authMethod: null,
+        user: null,
+      }));
+      void checkStatus();
+    };
+    window.addEventListener('leigod-auth-expired', onAuthExpired);
+    return () => window.removeEventListener('leigod-auth-expired', onAuthExpired);
+  }, [checkStatus]);
 
   // 轮询仪表盘状态 (每 15 秒同步一次)
   useEffect(() => {
@@ -201,6 +279,14 @@ export default function App() {
     }
   }, [isLoggedIn, actionToken]);
 
+  async function fetchConfigData() {
+    const confRes = await request('/api/config');
+    setConfig({
+      ...(confRes || {}),
+      passport_app_secret: '',
+    });
+  }
+
   async function fetchDashboardData() {
     try {
       const [accRes, loopRes] = await Promise.all([
@@ -210,10 +296,7 @@ export default function App() {
       setAccounts(accRes || []);
       setLoopState(loopRes);
 
-      if (currentTab === 'settings') {
-        const confRes = await request('/api/config');
-        setConfig(confRes || {});
-      } else if (currentTab === 'logs') {
+      if (currentTab === 'logs') {
         const logRes = await request('/api/logs');
         setLogs(logRes || []);
       }
@@ -226,57 +309,65 @@ export default function App() {
   function handleTabChange(tab: 'accounts' | 'settings' | 'logs') {
     setCurrentTab(tab);
     if (tab === 'settings') {
-      request('/api/config').then(setConfig).catch(console.error);
+      fetchConfigData().catch(console.error);
     } else if (tab === 'logs') {
       request('/api/logs').then(setLogs).catch(console.error);
     }
   }
 
-  // 初始化设置主密码
-  async function handleSetup(e: React.FormEvent) {
-    e.preventDefault();
-    if (setupPassword !== setupPasswordConfirm) {
-      alert('两次输入的密码不一致');
-      return;
-    }
-    if (setupPassword.length < 6) {
-      alert('密码长度至少需要 6 位');
-      return;
-    }
-    try {
-      const res = await request('/api/setup', {
-        method: 'POST',
-        body: JSON.stringify({ password: setupPassword }),
-      });
-      setToken(res.token);
-      setIsLoggedIn(true);
-      setIsInitialized(true);
-      fetchDashboardData();
-    } catch (err: any) {
-      alert(err.message);
-    }
-  }
-
-  // 登录
+  // Token 登录
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
+    setAuthError('');
     try {
       const res = await request('/api/login', {
         method: 'POST',
-        body: JSON.stringify({ password: loginPassword }),
+        body: JSON.stringify({ token: loginToken.trim() }),
       });
       setToken(res.token);
+      setLoginToken('');
       setIsLoggedIn(true);
+      await checkStatus();
       fetchDashboardData();
     } catch (err: any) {
-      alert(err.message);
+      setAuthError(err.message || '访问 Token 错误');
+    }
+  }
+
+  // MIAOMC Passport 登录
+  async function handlePassportLogin() {
+    setAuthError('');
+    setPassportRedirecting(true);
+    try {
+      const res = await request('/api/auth/passport/login', { method: 'POST' });
+      if (res.redirectUrl) {
+        window.location.href = res.redirectUrl;
+        return;
+      }
+      throw new Error('未获取到 Passport 授权跳转地址');
+    } catch (err: any) {
+      setAuthError(err.message || '发起 MIAOMC Passport 登录失败');
+      setPassportRedirecting(false);
     }
   }
 
   // 登出
-  function handleLogout() {
+  async function handleLogout() {
+    try {
+      await request('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // 忽略网络错误，强制清理本地状态
+    }
     clearToken();
     setIsLoggedIn(false);
+    setAuthState((prev) => ({
+      ...prev,
+      authenticated: false,
+      authMethod: null,
+      user: null,
+    }));
+    setCurrentTab('accounts');
+    await checkStatus();
   }
 
   // 延时快捷操作
@@ -394,13 +485,8 @@ export default function App() {
     setSavingConfig(true);
     try {
       const payload: any = { ...config };
-      if (newMasterPassword) {
-        if (newMasterPassword.length < 6) {
-          alert('新管理密码至少需要 6 位');
-          setSavingConfig(false);
-          return;
-        }
-        payload.new_password = newMasterPassword;
+      if (!payload.passport_app_secret) {
+        delete payload.passport_app_secret;
       }
       const res = await request('/api/config', {
         method: 'POST',
@@ -409,13 +495,52 @@ export default function App() {
       if (res.newToken) {
         setToken(res.newToken);
       }
-      setNewMasterPassword('');
+      await fetchConfigData();
+      await checkStatus();
       alert('系统配置已成功保存！');
     } catch (err: any) {
       alert(`保存失败: ${err.message}`);
     } finally {
       setSavingConfig(false);
     }
+  }
+
+  // 重置面板访问 Token
+  async function handleRegenerateToken() {
+    if (!confirm('确定要重置面板访问 Token 吗？重置后旧 Token 将立即失效。')) return;
+    setRegeneratingToken(true);
+    try {
+      const res = await request('/api/config', {
+        method: 'POST',
+        body: JSON.stringify({ regenerate_token: true }),
+      });
+      if (res.newToken) {
+        setToken(res.newToken);
+        setConfig((prev: any) => ({ ...prev, master_token: res.newToken }));
+        setShowMasterToken(true);
+      }
+      alert('面板访问 Token 已重置，请妥善保存新 Token！');
+    } catch (err: any) {
+      alert(`重置失败: ${err.message}`);
+    } finally {
+      setRegeneratingToken(false);
+    }
+  }
+
+  function handleAllowOnlyCurrentSubject() {
+    const sid = authState.user?.subjectId;
+    if (!sid) return;
+    const existing = String(config.passport_allowed_subjects || '')
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!existing.includes(sid)) {
+      existing.push(sid);
+    }
+    setConfig((prev: any) => ({
+      ...prev,
+      passport_allowed_subjects: existing.join(', '),
+    }));
   }
 
   // 测试 Webhook 发送
@@ -544,6 +669,28 @@ export default function App() {
     navigator.clipboard.writeText(config.hmac_secret);
     setCopiedHmac(true);
     setTimeout(() => setCopiedHmac(false), 2000);
+  }
+
+  function handleCopyMasterToken() {
+    if (!config.master_token) return;
+    navigator.clipboard.writeText(config.master_token);
+    setCopiedMasterToken(true);
+    setTimeout(() => setCopiedMasterToken(false), 2000);
+  }
+
+  function handleCopyCallbackUrl() {
+    const url = config.passport_callback_url || config.passport_suggested_callback_url;
+    if (!url) return;
+    navigator.clipboard.writeText(url);
+    setCopiedCallbackUrl(true);
+    setTimeout(() => setCopiedCallbackUrl(false), 2000);
+  }
+
+  function handleCopySubjectId() {
+    if (!authState.user?.subjectId) return;
+    navigator.clipboard.writeText(authState.user.subjectId);
+    setCopiedSubjectId(true);
+    setTimeout(() => setCopiedSubjectId(false), 2000);
   }
 
   // 1. 如果是移动端快捷 Action 控制页面
@@ -722,91 +869,7 @@ export default function App() {
     );
   }
 
-  // 2. 首次初始化引导界面
-  if (!isInitialized) {
-    return (
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          minHeight: '100vh',
-          padding: 20,
-        }}
-      >
-        <div className="card" style={{ maxWidth: 420, width: '100%' }}>
-          <div
-            style={{
-              width: 48,
-              height: 48,
-              borderRadius: 12,
-              background: 'rgba(37, 99, 235, 0.15)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              margin: '0 auto 16px',
-              color: 'var(--accent-primary)',
-            }}
-          >
-            <ShieldCheck size={26} />
-          </div>
-          <h2 style={{ fontSize: 18, fontWeight: 600, textAlign: 'center', marginBottom: 6 }}>
-            欢迎使用雷神守护
-          </h2>
-          <p
-            style={{
-              color: 'var(--text-secondary)',
-              fontSize: 13,
-              textAlign: 'center',
-              marginBottom: 20,
-            }}
-          >
-            首次启动，请为软路由控制面板设置一个主管理密码。
-          </p>
-
-          <form onSubmit={handleSetup} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div>
-              <label style={{ display: 'block', fontSize: 12, color: 'var(--text-secondary)', marginBottom: 6 }}>
-                设置管理密码
-              </label>
-              <input
-                type="password"
-                value={setupPassword}
-                onChange={(e) => setSetupPassword(e.target.value)}
-                placeholder="至少 6 位密码"
-                required
-              />
-            </div>
-            <div>
-              <label style={{ display: 'block', fontSize: 12, color: 'var(--text-secondary)', marginBottom: 6 }}>
-                确认密码
-              </label>
-              <input
-                type="password"
-                value={setupPasswordConfirm}
-                onChange={(e) => setSetupPasswordConfirm(e.target.value)}
-                placeholder="再次输入以确认"
-                required
-              />
-            </div>
-            <button
-              type="submit"
-              style={{
-                marginTop: 8,
-                background: 'var(--accent-primary)',
-                color: '#fff',
-                padding: '11px',
-              }}
-            >
-              初始化并进入系统
-            </button>
-          </form>
-        </div>
-      </div>
-    );
-  }
-
-  // 3. 登录界面
+  // 2. 登录界面：已连接 MIAOMC Passport 时仅展示 Passport 登录；未连接时仅展示 Token 登录
   if (!isLoggedIn) {
     return (
       <div
@@ -818,7 +881,7 @@ export default function App() {
           padding: 20,
         }}
       >
-        <div className="card" style={{ maxWidth: 380, width: '100%' }}>
+        <div className="card" style={{ maxWidth: 400, width: '100%' }}>
           <div
             style={{
               width: 48,
@@ -837,43 +900,141 @@ export default function App() {
           <h2 style={{ fontSize: 18, fontWeight: 600, textAlign: 'center', marginBottom: 6 }}>
             登录雷神守护控制面板
           </h2>
-          <p
-            style={{
-              color: 'var(--text-secondary)',
-              fontSize: 13,
-              textAlign: 'center',
-              marginBottom: 20,
-            }}
-          >
-            输入管理员密码以管理账号与守护策略
-          </p>
 
-          <form onSubmit={handleLogin} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div>
-              <label style={{ display: 'block', fontSize: 12, color: 'var(--text-secondary)', marginBottom: 6 }}>
-                管理密码
-              </label>
-              <input
-                type="password"
-                value={loginPassword}
-                onChange={(e) => setLoginPassword(e.target.value)}
-                placeholder="输入管理密码"
-                required
-                autoFocus
-              />
-            </div>
-            <button
-              type="submit"
-              style={{
-                marginTop: 6,
-                background: 'var(--accent-primary)',
-                color: '#fff',
-                padding: '11px',
-              }}
-            >
-              登录面板
-            </button>
-          </form>
+          {authState.passportEnabled ? (
+            <>
+              <p
+                style={{
+                  color: 'var(--text-secondary)',
+                  fontSize: 13,
+                  textAlign: 'center',
+                  marginBottom: 18,
+                }}
+              >
+                当前已连接 MIAOMC Passport 统一认证服务
+              </p>
+
+              {authError && (
+                <div
+                  style={{
+                    marginBottom: 16,
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    fontSize: 12,
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 8,
+                    background: 'rgba(239, 68, 68, 0.1)',
+                    color: '#f87171',
+                    border: '1px solid rgba(239, 68, 68, 0.3)',
+                    lineHeight: 1.5,
+                  }}
+                >
+                  <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>{authError}</span>
+                </div>
+              )}
+
+              <button
+                type="button"
+                disabled={passportRedirecting}
+                onClick={handlePassportLogin}
+                style={{
+                  width: '100%',
+                  background: 'var(--accent-primary)',
+                  color: '#fff',
+                  padding: '12px',
+                  fontSize: 14,
+                }}
+              >
+                {passportRedirecting ? (
+                  <>
+                    <RefreshCw size={15} className="animate-spin" /> 正在跳转至 Passport...
+                  </>
+                ) : (
+                  <>
+                    <UserCheck size={16} /> 使用 MIAOMC Passport 登录
+                  </>
+                )}
+              </button>
+            </>
+          ) : (
+            <>
+              <p
+                style={{
+                  color: 'var(--text-secondary)',
+                  fontSize: 13,
+                  textAlign: 'center',
+                  marginBottom: 18,
+                }}
+              >
+                输入访问 Token 以管理账号与守护策略
+              </p>
+
+              {authError && (
+                <div
+                  style={{
+                    marginBottom: 16,
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    fontSize: 12,
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 8,
+                    background: 'rgba(239, 68, 68, 0.1)',
+                    color: '#f87171',
+                    border: '1px solid rgba(239, 68, 68, 0.3)',
+                    lineHeight: 1.5,
+                  }}
+                >
+                  <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>{authError}</span>
+                </div>
+              )}
+
+              <form onSubmit={handleLogin} style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      marginBottom: 6,
+                    }}
+                  >
+                    <label style={{ fontSize: 12, color: 'var(--text-secondary)' }}>访问 Token</label>
+                    <button
+                      type="button"
+                      onClick={() => setShowLoginToken(!showLoginToken)}
+                      style={{ background: 'transparent', color: 'var(--text-muted)', padding: 0 }}
+                    >
+                      {showLoginToken ? <EyeOff size={13} /> : <Eye size={13} />}
+                    </button>
+                  </div>
+                  <input
+                    type={showLoginToken ? 'text' : 'password'}
+                    value={loginToken}
+                    onChange={(e) => setLoginToken(e.target.value)}
+                    placeholder="输入服务端启动日志中的访问 Token"
+                    style={{ fontFamily: 'monospace', fontSize: 13 }}
+                    required
+                    autoFocus
+                  />
+                </div>
+                <button
+                  type="submit"
+                  style={{
+                    marginTop: 6,
+                    background: 'var(--accent-primary)',
+                    color: '#fff',
+                    padding: '11px',
+                  }}
+                >
+                  <KeyRound size={15} /> 使用 Token 登录
+                </button>
+              </form>
+            </>
+          )}
         </div>
       </div>
     );
@@ -974,6 +1135,16 @@ export default function App() {
           >
             <RefreshCw size={14} /> 立即巡检
           </button>
+
+          {authState.authMethod === 'passport' && authState.user && (
+            <span
+              className="badge badge-info"
+              title={`${authState.user.subjectType} · ${authState.user.subjectId}`}
+              style={{ padding: '5px 10px' }}
+            >
+              <UserCheck size={12} /> {authState.user.subjectName}
+            </span>
+          )}
 
           <button
             onClick={handleLogout}
@@ -1434,6 +1605,203 @@ export default function App() {
             </div>
           </div>
 
+          {/* MIAOMC Passport 统一认证配置 */}
+          <div className="card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexWrap: 'wrap', gap: 8 }}>
+              <h3 style={{ fontSize: 15, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 8 }}>
+                <UserCheck size={16} /> MIAOMC Passport 统一认证
+              </h3>
+              {config.passport_enabled ? (
+                <span className="badge badge-success">
+                  <span className="badge-dot" />
+                  {config.passport_source === 'env' ? '已连接 (环境变量)' : '已连接 (面板配置)'}
+                </span>
+              ) : (
+                <span className="badge badge-muted">
+                  <span className="badge-dot" /> 未连接 (Token 登录模式)
+                </span>
+              )}
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              {authState.authMethod === 'passport' && authState.user && (
+                <div
+                  style={{
+                    background: 'var(--bg-secondary)',
+                    border: '1px solid var(--border)',
+                    borderRadius: 8,
+                    padding: '10px 12px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ fontSize: 12 }}>
+                    <div style={{ fontWeight: 600, color: 'var(--text-primary)', marginBottom: 2 }}>
+                      当前登录主体：{authState.user.subjectName}
+                      <span style={{ color: 'var(--text-muted)', fontWeight: 400, marginLeft: 6 }}>
+                        ({authState.user.subjectType})
+                      </span>
+                    </div>
+                    <div style={{ fontFamily: 'monospace', color: 'var(--text-muted)' }}>
+                      Subject ID: {authState.user.subjectId}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      onClick={handleCopySubjectId}
+                      style={{ background: 'var(--bg-card)', border: '1px solid var(--border)', padding: '5px 10px', fontSize: 12 }}
+                    >
+                      {copiedSubjectId ? <Check size={13} color="#34d399" /> : <Copy size={13} />}
+                      {copiedSubjectId ? '已复制' : '复制 ID'}
+                    </button>
+                    {!config.passport_allowed_subjects_from_env && (
+                      <button
+                        type="button"
+                        onClick={handleAllowOnlyCurrentSubject}
+                        style={{ background: 'var(--bg-card)', border: '1px solid var(--border)', padding: '5px 10px', fontSize: 12, color: 'var(--accent-primary)' }}
+                      >
+                        仅允许当前账号
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {config.passport_source === 'env' ? (
+                <>
+                  <div
+                    style={{
+                      background: 'rgba(59, 130, 246, 0.08)',
+                      border: '1px solid rgba(59, 130, 246, 0.25)',
+                      borderRadius: 8,
+                      padding: '10px 12px',
+                      fontSize: 12,
+                      color: '#93c5fd',
+                      lineHeight: 1.5,
+                    }}
+                  >
+                    当前 MIAOMC Passport 凭证由环境变量 <code>PASSPORT_APP_ID</code> / <code>PASSPORT_APP_SECRET</code> 托管，如需修改或关闭请编辑 <code>.env</code> 并重启服务。
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 14 }}>
+                    <div>
+                      <label style={{ display: 'block', fontSize: 13, marginBottom: 6 }}>App ID</label>
+                      <input type="text" readOnly value={config.passport_app_id || ''} style={{ fontFamily: 'monospace', fontSize: 12, color: 'var(--text-secondary)' }} />
+                    </div>
+                    <div>
+                      <label style={{ display: 'block', fontSize: 13, marginBottom: 6 }}>Passport API Base URL</label>
+                      <input type="text" readOnly value={config.passport_api_base || ''} style={{ fontFamily: 'monospace', fontSize: 12, color: 'var(--text-secondary)' }} />
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer', width: 'fit-content' }}>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(config.passport_db_enabled)}
+                      onChange={(e) => setConfig({ ...config, passport_db_enabled: e.target.checked })}
+                      style={{ width: 16, height: 16, accentColor: 'var(--accent-primary)' }}
+                    />
+                    启用 MIAOMC Passport 登录（开启后登录页仅展示 Passport 登录按钮）
+                  </label>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 14 }}>
+                    <div>
+                      <label style={{ display: 'block', fontSize: 13, marginBottom: 6 }}>App ID (UUID)</label>
+                      <input
+                        type="text"
+                        value={config.passport_app_id || ''}
+                        onChange={(e) => setConfig({ ...config, passport_app_id: e.target.value })}
+                        placeholder="如 550e8400-e29b-41d4-a716-446655440000"
+                        style={{ fontFamily: 'monospace', fontSize: 12 }}
+                      />
+                    </div>
+
+                    <div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                        <label style={{ fontSize: 13 }}>App Secret</label>
+                        <button
+                          type="button"
+                          onClick={() => setShowPassportSecret(!showPassportSecret)}
+                          style={{ background: 'transparent', color: 'var(--text-muted)', padding: 0 }}
+                        >
+                          {showPassportSecret ? <EyeOff size={13} /> : <Eye size={13} />}
+                        </button>
+                      </div>
+                      <input
+                        type={showPassportSecret ? 'text' : 'password'}
+                        value={config.passport_app_secret || ''}
+                        onChange={(e) => setConfig({ ...config, passport_app_secret: e.target.value })}
+                        placeholder={config.passport_has_secret ? '已加密保存（留空保持不变）' : '64 位十六进制密钥（AES 加密存储）'}
+                        style={{ fontFamily: 'monospace', fontSize: 12 }}
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label style={{ display: 'block', fontSize: 13, marginBottom: 6 }}>Passport API Base URL</label>
+                    <input
+                      type="text"
+                      value={config.passport_api_base || 'https://passport.miaomc.cn/api/v1'}
+                      onChange={(e) => setConfig({ ...config, passport_api_base: e.target.value })}
+                      placeholder="https://passport.miaomc.cn/api/v1"
+                      style={{ fontFamily: 'monospace', fontSize: 12 }}
+                    />
+                  </div>
+                </>
+              )}
+
+              <div>
+                <label style={{ display: 'block', fontSize: 13, marginBottom: 6 }}>
+                  回调地址 (Callback URL，选填)
+                </label>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <input
+                    type="text"
+                    readOnly={Boolean(config.passport_callback_from_env)}
+                    value={config.passport_callback_url || ''}
+                    onChange={(e) => setConfig({ ...config, passport_callback_url: e.target.value })}
+                    placeholder={config.passport_suggested_callback_url || '留空则按访问地址自动推导'}
+                    style={{ fontFamily: 'monospace', fontSize: 12, color: config.passport_callback_from_env ? 'var(--text-secondary)' : undefined }}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleCopyCallbackUrl}
+                    style={{ background: 'var(--bg-secondary)', border: '1px solid var(--border)', whiteSpace: 'nowrap' }}
+                  >
+                    {copiedCallbackUrl ? <Check size={14} color="#34d399" /> : <Copy size={14} />}
+                    {copiedCallbackUrl ? '已复制' : '复制回调地址'}
+                  </button>
+                </div>
+                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  请在 MIAOMC Passport 开放平台应用的 <code>callback_urls</code> 白名单中添加：
+                  <code>{config.passport_callback_url || config.passport_suggested_callback_url || '-'}</code>
+                </span>
+              </div>
+
+              <div>
+                <label style={{ display: 'block', fontSize: 13, marginBottom: 6 }}>
+                  允许登录的 Subject ID 白名单（选填，逗号分隔）
+                </label>
+                <input
+                  type="text"
+                  readOnly={Boolean(config.passport_allowed_subjects_from_env)}
+                  value={config.passport_allowed_subjects || ''}
+                  onChange={(e) => setConfig({ ...config, passport_allowed_subjects: e.target.value })}
+                  placeholder="留空表示允许所有已授权该应用的 Passport 用户登录"
+                  style={{ fontFamily: 'monospace', fontSize: 12, color: config.passport_allowed_subjects_from_env ? 'var(--text-secondary)' : undefined }}
+                />
+                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  建议配置为你的 Passport <code>subject_id</code>（UUID），避免他人登录控制面板。
+                </span>
+              </div>
+            </div>
+          </div>
+
           {/* 外部网络与安全配置 */}
           <div className="card">
             <h3 style={{ fontSize: 15, fontWeight: 600, marginBottom: 16, display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -1480,14 +1848,51 @@ export default function App() {
                 </span>
               </div>
 
-              <div style={{ paddingTop: 8, borderTop: '1px solid var(--border)' }}>
-                <label style={{ display: 'block', fontSize: 13, marginBottom: 6 }}>修改控制面板管理密码</label>
-                <input
-                  type="password"
-                  value={newMasterPassword}
-                  onChange={(e) => setNewMasterPassword(e.target.value)}
-                  placeholder="留空表示不修改管理员密码"
-                />
+              <div style={{ paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                  <label style={{ fontSize: 13 }}>面板访问 Token（未连接 Passport 时用于登录）</label>
+                  <button
+                    type="button"
+                    onClick={() => setShowMasterToken(!showMasterToken)}
+                    style={{ background: 'transparent', color: 'var(--text-muted)', padding: 0 }}
+                  >
+                    {showMasterToken ? <EyeOff size={13} /> : <Eye size={13} />}
+                  </button>
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <input
+                    type={showMasterToken ? 'text' : 'password'}
+                    readOnly
+                    value={config.master_token || ''}
+                    style={{ fontFamily: 'monospace', fontSize: 13, color: 'var(--text-secondary)', flex: 1, minWidth: 200 }}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleCopyMasterToken}
+                    style={{ background: 'var(--bg-secondary)', border: '1px solid var(--border)', whiteSpace: 'nowrap' }}
+                  >
+                    {copiedMasterToken ? <Check size={14} color="#34d399" /> : <Copy size={14} />}
+                    {copiedMasterToken ? '已复制' : '复制 Token'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(config.token_from_env) || regeneratingToken}
+                    onClick={handleRegenerateToken}
+                    style={{
+                      background: 'rgba(239, 68, 68, 0.12)',
+                      color: '#f87171',
+                      border: '1px solid rgba(239, 68, 68, 0.3)',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    <RefreshCw size={13} /> {regeneratingToken ? '重置中...' : '重置 Token'}
+                  </button>
+                </div>
+                <span style={{ fontSize: 12, color: 'var(--text-muted)', display: 'block', marginTop: 4 }}>
+                  {config.token_from_env
+                    ? '当前 Token 由环境变量 ADMIN_TOKEN 固定指定，如需修改请编辑 .env 后重启服务。'
+                    : '也可在 .env 中设置 ADMIN_TOKEN 固定此值；用于未连接 MIAOMC Passport 时的面板登录与 API Bearer 鉴权。'}
+                </span>
               </div>
             </div>
           </div>
